@@ -193,7 +193,8 @@ async function boot() {
   // Pass teardown so the updater can fully shut the proxy and any fallback
   // child processes down BEFORE the installer runs — otherwise NSIS finds a
   // running mkEvent.exe and reports "mkEvent cannot be closed".
-  if (app.isPackaged) {
+  // Canada build: never auto-update, or the regular mkEvent release would replace it.
+  if (app.isPackaged && false) {
     require('./updater.cjs').initAutoUpdater(() => window, teardown);
   }
 }

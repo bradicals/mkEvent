@@ -87,7 +87,8 @@ function makeRunBrowserFallback(log) {
         return;
       }
 
-      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      // Canada build: cboca.io admin has 2FA on, so the fallback browser is always headed.
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', MKEVENT_HEADED: '1' };
       // Give the fallback a real, writable place for failure screenshots
       // instead of its hardcoded default.
       try { env.MKEVENT_LOG_DIR = path.join(app.getPath('userData'), 'logs'); } catch (_) {}

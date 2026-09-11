@@ -15,8 +15,8 @@
     "release:win": "npm run build && electron-builder --win --publish always"
   },
   "build": {
-    "appId": "io.cbo.mkevent",
-    "productName": "mkEvent",
+    "appId": "io.cbo.mkevent.canada",
+    "productName": "mkEvent-EXPERIMENTAL CANADA BUILD",
     "directories": {
       "output": "release"
     },
