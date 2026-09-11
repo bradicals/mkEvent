@@ -310,6 +310,19 @@
     }
   }
 
+  // ponytail: bulk POSTs run one DB insert per record on the server, and 1775
+  // bidders in one request blew past its 30s execution limit (cboca.io, 2026-09-11).
+  // Chunk and merge; raise BULK_CHUNK if the server gets faster.
+  const BULK_CHUNK = 200;
+  async function postInChunks(client, url, key, records) {
+    const merged = [];
+    for (let i = 0; i < records.length; i += BULK_CHUNK) {
+      const resp = await client.post(url, { [key]: records.slice(i, i + BULK_CHUNK) });
+      merged.push(...extractResourceItems(resp));
+    }
+    return { data: merged };
+  }
+
   function extractResourceItems(response) {
     if (Array.isArray(response)) return response;
     if (Array.isArray(response?.data)) return response.data;
@@ -501,7 +514,7 @@
     async createBulk(eventId, bidders) {
       const count = bidders.length;
       this.progress.run('bidders', `Creating ${count} bulk bidders…`);
-      const created = await this.client.post(`/events/${eventId}/bidders/bulk`, { bidders });
+      const created = await postInChunks(this.client, `/events/${eventId}/bidders/bulk`, 'bidders', bidders);
       this.progress.ok('bidders', `${count} bulk bidders created`);
       return created;
     }
@@ -549,7 +562,7 @@
     async createBulk(eventId, items) {
       const count = items.length;
       this.progress.run('items', `Creating ${count} bulk items…`);
-      const created = await this.client.post(`/events/${eventId}/items/bulk`, { items });
+      const created = await postInChunks(this.client, `/events/${eventId}/items/bulk`, 'items', items);
       this.progress.ok('items', `${count} bulk items created`);
       return created;
     }

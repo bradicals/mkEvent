@@ -296,6 +296,22 @@ test('BidderAdapter.createOne retries on bidder number collision', async () => {
   assert.ok(logs.some((l) => l.kind === 'warn' && l.msg.includes('300 → 301')), 'should warn about adjusted number');
 });
 
+test('BidderAdapter.createBulk splits large batches into chunks and merges results', async () => {
+  const sizes = [];
+  model.apiProxyCall = (_a, _u, _m, _d, body) => {
+    sizes.push(body.bidders.length);
+    return Promise.resolve({ status: 201, headers: {}, body: JSON.stringify({ data: body.bidders }) });
+  };
+  const client = new engine.ClickBidApiClient({ apiBaseUrl: 'https://x/api/v4', orgToken: 't' });
+  const adapter = new engine.BidderAdapter(client, new engine.ProgressReporter(capturingProgress().callbacks));
+
+  const created = await adapter.createBulk('evt-1', model.generateBidders({ count: 450, startNum: 1 }));
+
+  assert.deepEqual(sizes, [200, 200, 50]);
+  assert.equal(created.data.length, 450);
+  assert.equal(created.data[449].bidder_number, 450);
+});
+
 test('ItemAdapter.createBulk sends bulk item payload to /items/bulk', async () => {
   let capturedBody;
   let capturedUrl;
