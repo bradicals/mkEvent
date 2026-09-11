@@ -16,6 +16,12 @@
  */
 
 const { fakerEN_US } = require('@faker-js/faker');
+
+// ponytail: MKEVENT_HEADED=1 shows the browser so a human can type a 2FA code.
+// Session cookies are saved per host so only the first login of a run prompts.
+const HEADED = Boolean(process.env.MKEVENT_HEADED);
+const LOG_DIR = process.env.MKEVENT_LOG_DIR || require('path').join(require('os').tmpdir(), 'mkEvent-logs');
+const sessionFileFor = (baseUrl) => require('path').join(LOG_DIR, `admin-session-${new URL(baseUrl).hostname}.json`);
 const API_TICKET_PURCHASE_CONCURRENCY = 4;
 // Browser/Stripe checkout purchases (credit card, and donation-bearing purchases
 // routed there) run in parallel up to this limit. Raised from 2 to 4 to cut
@@ -359,7 +365,16 @@ async function waitForLoginOutcome(page, timeout = 30000) {
         .innerText()).trim(),
     }));
 
-  const result = await Promise.race([urlPromise, errorPromise]);
+  const twoFactorPromise = page.getByText(/enter token sent to/i).first()
+    .waitFor({ state: 'visible', timeout })
+    .then(async () => {
+      if (!HEADED) return { ok: false, message: '2FA code required. Set MKEVENT_HEADED=1 and enter the code in the browser window.' };
+      process.stderr.write('[fallback] 2FA prompt shown - enter the code in the browser window (5 min)...\n');
+      await page.waitForURL(/.*\/(select-organization|organizations|events|welcome)/, { timeout: 300000 });
+      return { ok: true, url: page.url() };
+    });
+
+  const result = await Promise.race([urlPromise, errorPromise, twoFactorPromise]);
   if (!result.ok) {
     throw new Error(`Admin login failed: ${result.message}`);
   }
@@ -367,14 +382,24 @@ async function waitForLoginOutcome(page, timeout = 30000) {
 }
 
 async function loginToAdminSession(page, payload) {
+  const sessionFile = sessionFileFor(payload.baseUrl);
+  try {
+    await page.context().addCookies(JSON.parse(require('fs').readFileSync(sessionFile, 'utf8')).cookies);
+    process.stderr.write('[fallback] Loaded saved admin session cookies\n');
+  } catch (_) {}
   process.stderr.write(`[fallback] Navigating to login: ${payload.baseUrl}/admin/login.php\n`);
   await page.goto(`${payload.baseUrl}/admin/login.php`, { waitUntil: 'domcontentloaded' });
   process.stderr.write(`[fallback] Login page URL: ${page.url()}\n`);
-  await page.locator('#username').fill(payload.adminEmail);
-  await page.locator('#password').fill(payload.adminPassword);
-  await page.locator('#login').click();
-  process.stderr.write('[fallback] Login clicked, waiting for post-login navigation...\n');
-  await waitForLoginOutcome(page, 30000);
+  if (await page.locator('#username').isVisible()) {
+    await page.locator('#username').fill(payload.adminEmail);
+    await page.locator('#password').fill(payload.adminPassword);
+    await page.locator('#login').click();
+    process.stderr.write('[fallback] Login clicked, waiting for post-login navigation...\n');
+    await waitForLoginOutcome(page, 30000);
+  } else {
+    process.stderr.write('[fallback] Saved session still valid, skipping login\n');
+  }
+  try { await page.context().storageState({ path: sessionFile }); } catch (_) {}
   process.stderr.write(`[fallback] Post-login URL: ${page.url()}\n`);
   await maybeSelectOrganization(page, payload.organizationId);
   process.stderr.write(`[fallback] After org selection, URL: ${page.url()}\n`);
@@ -3030,7 +3055,7 @@ async function applyPostItemConfig(payload) {
   }
 
   const browser = await browserType.launch({
-    headless: true,
+    headless: !HEADED,
     args: ['--ignore-certificate-errors'],
   });
   const page = await browser.newPage();
@@ -3114,7 +3139,7 @@ async function createEventViaAdmin(payload) {
   }
 
   const browser = await browserType.launch({
-    headless: true,
+    headless: !HEADED,
     args: ['--ignore-certificate-errors'],
   });
   const page = await browser.newPage();
@@ -3242,7 +3267,7 @@ async function createEventViaAdmin(payload) {
   } catch (err) {
     // Screenshot on failure for diagnostics
     const pathMod = require('path');
-    const logDir = process.env.MKEVENT_LOG_DIR || pathMod.join(require('os').tmpdir(), 'mkEvent-logs');
+    const logDir = LOG_DIR;
     try {
       const fs = require('fs');
       if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
@@ -3267,7 +3292,7 @@ async function applyStandalonePostCreateActivity(payload) {
   }
 
   const browser = await browserType.launch({
-    headless: true,
+    headless: !HEADED,
     args: ['--ignore-certificate-errors'],
   });
   const page = await browser.newPage();
