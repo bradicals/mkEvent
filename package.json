@@ -39,7 +39,7 @@
         "to": "ms-playwright",
         "filter": [
           "**/*",
-          "!chromium-*/**"
+          "!chromium_headless_shell-*/**"
         ]
       }
     ],
