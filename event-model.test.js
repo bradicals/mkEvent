@@ -608,6 +608,7 @@ test('generateItems with useFaker produces type-appropriate names and varied pri
 test('environment presets derive API URL from the single base URL', () => {
   assert.equal(model.ENVIRONMENTS.dev.baseUrl, 'https://cbodev.bid');
   assert.equal(model.ENVIRONMENTS.dev4.baseUrl, 'https://cbodev4.com');
+  assert.equal(model.ENVIRONMENTS.canada.baseUrl, 'https://cboca.io');
   assert.deepEqual(model.environmentPatch('triage'), {
     env: 'triage',
     environmentLabel: 'Triage',
@@ -1292,6 +1293,71 @@ test('httpCreateEvent re-attaches eventLikelyCreated from the error envelope', a
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('normalizeTicketPages expands pageCount into template clones with suffixed names', () => {
+  const normalized = model.normalizeTicketPages({
+    enabled: true,
+    preset: 'custom',
+    pageCount: 17,
+    pages: [{ formName: 'tix', displayName: 'Tickets', individualTickets: [{ name: 'VIP', price: 250 }] }],
+  });
+  assert.equal(normalized.pageCount, 17);
+  assert.equal(normalized.pages.length, 17);
+  assert.equal(normalized.pages[0].formName, 'tix');
+  assert.equal(normalized.pages[1].formName, 'tix2');
+  assert.equal(normalized.pages[16].formName, 'tix17');
+  assert.equal(normalized.pages[1].displayName, 'Tickets 2');
+  const formNames = new Set(normalized.pages.map((page) => page.formName));
+  assert.equal(formNames.size, 17);
+  // Clones copy the template config.
+  assert.equal(normalized.pages[16].individualTickets[0].name, 'VIP');
+  assert.equal(normalized.pages[16].individualTickets[0].price, 250);
+});
+
+test('normalizeTicketPages re-expands clones from an edited template and truncates when pageCount drops', () => {
+  const expanded = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 3,
+    pages: [{ formName: 'tix', individualTickets: [{ name: 'General Admission', price: 100 }] }],
+  });
+  // UI writes back only the edited template; clones must pick up the edit.
+  const edited = model.normalizeTicketPages({
+    ...expanded,
+    pages: [{ ...expanded.pages[0], individualTickets: [{ name: 'Gala Seat', price: 175 }] }],
+  });
+  assert.equal(edited.pages.length, 3);
+  assert.equal(edited.pages[2].individualTickets[0].name, 'Gala Seat');
+  assert.equal(edited.pages[2].individualTickets[0].price, 175);
+
+  const truncated = model.normalizeTicketPages({ ...edited, pageCount: 1 });
+  assert.equal(truncated.pages.length, 1);
+  assert.equal(truncated.pageCount, 1);
+});
+
+test('normalizeTicketPages clamps pageCount and defaults it from explicit pages', () => {
+  assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 500, pages: [] }).pageCount, 30);
+  assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 0, pages: [] }).pageCount, 1);
+  assert.equal(model.normalizeTicketPages().pageCount, 1);
+
+  // Old recipes with explicit multi-page arrays and no pageCount keep every page.
+  const legacy = model.normalizeTicketPages({
+    enabled: true,
+    pages: [{ formName: 'tix' }, { formName: 'gala' }],
+  });
+  assert.equal(legacy.pageCount, 2);
+  assert.equal(legacy.pages.length, 2);
+  assert.equal(legacy.pages[1].formName, 'gala');
+});
+
+test('normalizeTicketPages keeps clone form names within the 20-char clamp', () => {
+  const normalized = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 12,
+    pages: [{ formName: 'a'.repeat(20) }],
+  });
+  assert.equal(normalized.pages[11].formName.length <= 20, true);
+  assert.equal(new Set(normalized.pages.map((page) => page.formName)).size, 12);
 });
 
 test('normalizeTicketPages is idempotent for page-level custom questions', () => {

@@ -38,10 +38,10 @@ async function withUpstream(handler, run) {
   }
 }
 
-test('default allowlist contains the six ClickBid hosts', () => {
+test('default allowlist contains the seven ClickBid hosts', () => {
   assert.deepStrictEqual(
     [...TRUSTED_CLICKBID_HOSTS].sort(),
-    ['cbo.bid', 'cbodev.bid', 'cbodev2.com', 'cbodev3.com', 'cbodev4.com', 'cbotriage.bid'],
+    ['cbo.bid', 'cboca.io', 'cbodev.bid', 'cbodev2.com', 'cbodev3.com', 'cbodev4.com', 'cbotriage.bid'],
   );
 });
 

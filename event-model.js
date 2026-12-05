@@ -73,6 +73,7 @@
     dev2: Object.freeze({ label: 'Dev 2', baseUrl: 'https://cbodev2.com' }),
     dev3: Object.freeze({ label: 'Dev 3', baseUrl: 'https://cbodev3.com' }),
     dev4: Object.freeze({ label: 'Dev 4', baseUrl: 'https://cbodev4.com' }),
+    canada: Object.freeze({ label: 'Canada', baseUrl: 'https://cboca.io' }),
   });
 
   function trimTrailingSlash(value) {
@@ -647,10 +648,24 @@
       };
     });
 
+    // Ticket 7720 follow-up: expand pageCount into clones of the template page
+    // so QA can reproduce many-page events (e.g. 17 pages breaking manage_tickets).
+    // The UI only writes back pages[0], so expanding here re-propagates template edits.
+    const pageCount = Math.min(30, Math.max(1, Math.round(Number(base.pageCount)) || pages.length));
+    while (pages.length < pageCount) {
+      const clone = JSON.parse(JSON.stringify(pages[0]));
+      const suffix = String(pages.length + 1);
+      clone.formName = clampString(clone.formName, 20 - suffix.length) + suffix;
+      clone.displayName = `${clampString(clone.displayName, 79 - suffix.length)} ${suffix}`;
+      pages.push(clone);
+    }
+    if (pages.length > pageCount) pages.length = pageCount;
+
     return {
       enabled,
       preset,
       useFaker: Boolean(base.useFaker || defaults.useFaker),
+      pageCount,
       pages,
     };
   }

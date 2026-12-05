@@ -14,6 +14,7 @@ const TRUSTED_CLICKBID_HOSTS = new Set([
   'cbodev2.com',
   'cbodev3.com',
   'cbodev4.com',
+  'cboca.io',
 ]);
 
 const REDACTED = '[REDACTED]';

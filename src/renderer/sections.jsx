@@ -959,6 +959,11 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
           <div className="help">Basic = one ticket + one sponsor. Full adds underwriting, selections, and questions.</div>
         </div>
         <div className="field">
+          <label>Number of ticket pages</label>
+          <input type="number" min="1" max="30" value={ticketPages.pageCount} onChange={e => commit({ pageCount: +e.target.value })} />
+          <div className="help">Pages 2+ clone this template with suffixed form names (<code>tix2</code>, <code>tix3</code>, …).</div>
+        </div>
+        <div className="field">
           <label>Form name</label>
           <input type="text" value={page.formName} onChange={e => commitPage({ formName: e.target.value })} />
           <div className="help">ClickBid default form is <code>tix</code>.</div>
