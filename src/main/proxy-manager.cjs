@@ -167,6 +167,7 @@ function makeRunHttpAdmin() {
     const sessionDir = getLogDir();
     if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist, sessionDir });
     if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist, sessionDir });
+    if (action === 'post-create-activity-http') return adminHttp.httpApplyPostCreateActivity(payload, { allowlist, sessionDir });
     throw new Error(`Unknown HTTP admin action: ${action}`);
   };
 }

@@ -836,7 +836,28 @@
         progress.warn('post-create', 'Skipping post-create activity because admin credentials are missing in Settings.');
       } else {
         progress.run('post-create', 'Applying post-create activity…');
-        await new BrowserPostCreateActivityAdapter(progress).apply(config, recipe, eventId, createdBidders, createdItems);
+        try {
+          const httpResult = await MODEL.httpApplyPostCreateActivity(config.api.proxyUrl, {
+            baseUrl: recipe.environment.baseUrl,
+            organizationId: recipe.environment.organizationId,
+            adminEmail: config.api.adminEmail,
+            adminPassword: config.api.adminPassword,
+            eventId,
+            eventSlug: recipe.event.slug,
+            ticketPages: recipe.ticketPages,
+            postCreateActivity: recipe.postCreateActivity,
+            bidders: createdBidders,
+            items: createdItems,
+          });
+          const pca = httpResult?.postCreateActivity || {};
+          progress.info('post-create', `HTTP post-create activity: ${pca.applied?.length || 0} applied, ${pca.skipped?.length || 0} skipped, ${pca.warnings?.length || 0} warnings.`);
+          const pcaLabel = (e) => [e.section, e.formName, e.target, e.bidder, e.item, e.name].filter(Boolean).join(' · ');
+          (pca.warnings || []).forEach((w) => progress.warn('post-create', `⚠ ${pcaLabel(w)}${pcaLabel(w) ? ': ' : ''}${w.message || 'unspecified warning'}`));
+          (pca.skipped || []).forEach((s) => progress.info('post-create', `↷ skipped ${pcaLabel(s)}${pcaLabel(s) ? ': ' : ''}${s.reason || ''}`));
+        } catch (httpErr) {
+          progress.info('post-create', `HTTP post-create activity failed (${httpErr.message}); using browser fallback…`);
+          await new BrowserPostCreateActivityAdapter(progress).apply(config, recipe, eventId, createdBidders, createdItems);
+        }
       }
     }
 

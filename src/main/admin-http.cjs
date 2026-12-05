@@ -7,6 +7,20 @@ const {
   buildTicketPageItemAttachmentPlans,
   buildTicketPagePlans,
   resolveSelectionSelectable,
+  buildTicketPurchaseSeedData,
+  buildTicketPurchaseRequestData,
+  buildTicketPurchaseExecutionPlan,
+  buildButlerCheckoutPlan,
+  buildButlerCheckoutPostData,
+  buildAuctionActivityPools,
+  chooseBidderForAuctionItem,
+  filterPostCreateAuctionItems,
+  filterPostCreateDonationItems,
+  resolvePostCreatePurchaseTarget,
+  resolvePostCreatePurchaseTargetForOrdinal,
+  resolveTicketPurchasePaymentSupport,
+  assignDonationFlags,
+  withRetry,
 } = require('../../browser-fallback.cjs');
 
 // ponytail: per-request ceiling so a stalled admin fetch can't hang event creation
@@ -15,6 +29,9 @@ const ADMIN_REQUEST_TIMEOUT_MS = 30000;
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const QUANTITY_TIER_CONCURRENCY = 4;
 const TICKET_RECORD_CONCURRENCY = 4;
+const TICKET_PURCHASE_HTTP_CONCURRENCY = 6;
+const POST_CREATE_ACTIVITY_CONCURRENCY = 4;
+const PAYMENT_METHOD_IDS = Object.freeze({ credit_card: 1, check: 2, cash: 5, invoice: 8 });
 
 function createJar() {
   const jar = new Map();
@@ -1100,6 +1117,759 @@ async function httpApplyPostItemConfig(payload, { fetchImpl = fetch, allowlist, 
   });
 }
 
+function extractDataset(tag) {
+  const dataset = {};
+  for (const m of String(tag || '').matchAll(/\bdata-([a-z0-9-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const key = m[1].toLowerCase().replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+    dataset[key] = decodeHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return dataset;
+}
+
+function extractQuestionsFromScope(scopeHtml) {
+  const questions = [];
+  const tags = [
+    ...(String(scopeHtml || '').match(/<select\b[^>]*>[\s\S]*?<\/select>/gi) || []),
+    ...(String(scopeHtml || '').match(/<(?:input|textarea)\b[^>]*>/gi) || []),
+  ];
+  for (const block of tags) {
+    const openTag = block.match(/^<[^>]+>/)?.[0] || block;
+    const cls = getAttr(openTag, 'class') || '';
+    if (!/\bcustom-question(?:-response)?\b/i.test(cls)) continue;
+    const ds = extractDataset(openTag);
+    if (!ds.id) continue;
+    let answer = '';
+    if (/^<select\b/i.test(block)) {
+      const opts = [...block.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi)];
+      const firstNonEmpty = opts.find((o) => {
+        const val = getAttr(o[1], 'value');
+        return val && val.trim();
+      });
+      answer = firstNonEmpty ? getAttr(firstNonEmpty[1], 'value') : '';
+    } else {
+      answer = 'QA Automation';
+    }
+    if (answer) questions.push({ questionId: ds.id, answer });
+  }
+  return questions;
+}
+
+function scrapePublicTicketFormSnapshot(html, publicUrl = '') {
+  const raw = String(html || '');
+  const stripeFormTag = raw.match(/<[^>]*\bid=["']stripe-payment-form["'][^>]*>/i)?.[0] || '';
+  const stripeDs = extractDataset(stripeFormTag);
+
+  const containers = raw.match(/<article\b[^>]*\bticket-container\b[^>]*>[\s\S]*?<\/article>/gi) || [];
+  const scopes = containers.length > 0 ? containers : [raw];
+
+  const targets = { individual: [], sponsor: [], underwriting: [] };
+  const donations = [];
+
+  for (const scope of scopes) {
+    const questions = extractQuestionsFromScope(scope);
+    for (const tag of scope.match(/<input\b[^>]*>/gi) || []) {
+      const cls = getAttr(tag, 'class') || '';
+      const ds = extractDataset(tag);
+      if (/\bcounter\b/i.test(cls)) {
+        if (ds.type === 'individual') targets.individual.push({ purchaseType: 'individual', dataset: ds, questions });
+        else if (ds.type === 'sponsor') targets.sponsor.push({ purchaseType: 'sponsor', dataset: ds, questions });
+      } else if (/\bunderwriting-ticket-checkbox\b/i.test(cls)) {
+        targets.underwriting.push({ purchaseType: 'underwriting', dataset: ds, questions });
+      } else if (/\bdonation-amount\b/i.test(cls)) {
+        donations.push({ dataset: ds, questions });
+      }
+    }
+  }
+
+  return {
+    organizationId: stripeDs.organizationId || '',
+    eventId: stripeDs.eventId || '',
+    targets,
+    donations,
+    hasDonationSection: donations.length > 0,
+    publicUrl,
+  };
+}
+
+function scrapeLaunchTicketUrl(html, baseUrl) {
+  for (const m of String(html || '').matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    if (!/Launch Ticket Page/i.test(m[2] || '')) continue;
+    const href = getAttr(m[1], 'href');
+    if (href) {
+      try { return new URL(href, baseUrl).toString(); } catch (_) { return ''; }
+    }
+  }
+  return '';
+}
+
+function scrapeCustomPaymentTypeRows(html) {
+  const map = new Map();
+  for (const m of String(html || '').matchAll(/<[^>]*\bcustom-payment-type-row\b[^>]*>[\s\S]*?<\/(?:div|tr|li)>/gi)) {
+    const block = m[0];
+    const openTag = block.match(/^<[^>]+>/)?.[0] || '';
+    const ds = extractDataset(openTag);
+    const inputTag = block.match(/<input\b[^>]*name=["']custom-payment-type["'][^>]*>/i)?.[0] || '';
+    const name = (getAttr(inputTag, 'value') || '').trim();
+    if (ds.id && name) map.set(name.toLowerCase(), { id: ds.id, name });
+  }
+  return map;
+}
+
+function scrapeButlerCheckoutHtml(html) {
+  const raw = String(html || '');
+  const rows = [];
+  for (const tag of raw.match(/<input\b[^>]*>/gi) || []) {
+    const cls = getAttr(tag, 'class') || '';
+    if (!/\bitem-row\b/i.test(cls)) continue;
+    if (!hasBoolAttr(tag, 'checked')) continue;
+    if (getAttr(tag, 'id') === 'credit-card-fees') continue;
+    const ds = extractDataset(tag);
+    rows.push({
+      itemId: ds.itemId || 0,
+      bidId: ds.bidId || 0,
+      taxable: ds.taxable || 0,
+      taxRate: ds.taxRate || 0,
+      taxAmount: parseFloat(ds.taxAmount || 0),
+      typeId: parseInt(ds.typeId || 0, 10),
+      fmv: ds.fmv || 0,
+      quantityCount: ds.quantityCount || 0,
+      quantityPurchased: ds.quantityPurchased || 0,
+      subTotal: parseFloat(ds.subTotal || 0),
+    });
+  }
+  const inputVal = (name) => {
+    const re = new RegExp(`<input\\b[^>]*\\bname=["']${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*>`, 'i');
+    const tag = raw.match(re)?.[0] || '';
+    return (getAttr(tag, 'value') || '').trim();
+  };
+  return {
+    rows,
+    queued: /id=["']checkout-message["']/i.test(raw),
+    firstName: inputVal('first-name'),
+    lastName: inputVal('last-name'),
+    address: inputVal('address'),
+    address2: inputVal('address2'),
+    city: inputVal('city'),
+    state: inputVal('state'),
+    zip: inputVal('zip'),
+    fmvAmount: parseFloat(inputVal('fmv-amount') || 0) || 0,
+    bidAmount: parseFloat(inputVal('bid-amount') || 0) || 0,
+    donationAmount: parseFloat(inputVal('donation-amount') || 0) || 0,
+  };
+}
+
+async function postStripeApi(fetchImpl, url, publishableKey, params) {
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v === undefined || v === null || v === '') continue;
+    body.append(k, String(v));
+  }
+  const resp = await fetchImpl(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${publishableKey}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(ADMIN_REQUEST_TIMEOUT_MS),
+  });
+  const text = await resp.text().catch(() => '');
+  const json = parseJsonSafe(text);
+  if (resp.status >= 400 || json?.error) {
+    throw new Error(json?.error?.message || json?.message || text || `Stripe request failed: HTTP ${resp.status}`);
+  }
+  return json;
+}
+
+function buildBidderDisplayName(bidder) {
+  const first = String(bidder?.first_name || bidder?.firstName || '').trim();
+  const last = String(bidder?.last_name || bidder?.lastName || '').trim();
+  return [first, last].filter(Boolean).join(' ') || `Bidder ${bidder?.bidder_number || bidder?.id || ''}`.trim();
+}
+
+function randomIntInclusive(min, max) {
+  const low = Math.min(min, max);
+  const high = Math.max(min, max);
+  return Math.floor(Math.random() * (high - low + 1)) + low;
+}
+
+function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug, allowlist }) {
+  const cache = new Map();
+
+  const authenticate = async (bidderId) => {
+    const tokenResp = await adminSession.request('POST', `${base}/ajax/admin/manage-bidders.php`, {
+      form: { action: 'log_in_as_bidder', bidderId: String(bidderId) },
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    const tokenData = parseJsonSafe(tokenResp.body);
+    if (tokenResp.status >= 400 || !tokenData?.success || !tokenData?.token) {
+      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: HTTP ${tokenResp.status}`);
+    }
+
+    const bidderRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
+    await bidderRequester.request('POST', `${base}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
+      form: { bidder_id: String(bidderId), token: String(tokenData.token) },
+    });
+
+    let csrfToken = '';
+    const xsrf = bidderRequester.jar.get('XSRF-TOKEN');
+    if (xsrf) {
+      csrfToken = decodeURIComponent(xsrf);
+    } else {
+      const auctionHtml = await bidderRequester.request('GET', `${base}/app/public/bidapp/${eventSlug}/auction`);
+      csrfToken = scrapeCsrfMeta(auctionHtml.body);
+      const afterXsrf = bidderRequester.jar.get('XSRF-TOKEN');
+      if (!csrfToken && afterXsrf) csrfToken = decodeURIComponent(afterXsrf);
+    }
+
+    return { requester: bidderRequester, csrfToken };
+  };
+
+  return {
+    get(bidderId) {
+      const key = String(bidderId);
+      if (!cache.has(key)) {
+        const p = authenticate(bidderId).catch((err) => {
+          cache.delete(key);
+          throw err;
+        });
+        cache.set(key, p);
+      }
+      return cache.get(key);
+    },
+    discard(bidderId) {
+      cache.delete(String(bidderId));
+    },
+  };
+}
+
+function bidappJsonHeaders(csrfToken) {
+  const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+  if (csrfToken) {
+    headers['X-CSRF-TOKEN'] = csrfToken;
+    headers['X-XSRF-TOKEN'] = csrfToken;
+  }
+  return headers;
+}
+
+const stripePublishableKeyCache = new Map();
+
+async function getCachedStripePublishableKey(session, base, organizationId) {
+  const key = `${base}|${organizationId}`;
+  if (stripePublishableKeyCache.has(key)) return stripePublishableKeyCache.get(key);
+  const resp = await session.request('GET', `${base}/app/public/api/stripe/v3/organizations/${organizationId}/key`, {
+    headers: { Accept: 'application/json' },
+  });
+  const body = parseJsonSafe(resp.body);
+  if (resp.status >= 400 || !body?.publicKey) {
+    throw new Error(`Stripe public key request failed (HTTP ${resp.status}): ${String(resp.body || '').slice(0, 300)}`);
+  }
+  stripePublishableKeyCache.set(key, body.publicKey);
+  return body.publicKey;
+}
+
+async function httpApplyPostCreateActivity(payload, {
+  fetchImpl = fetch,
+  allowlist,
+  sessionPool,
+  sessionDir,
+  purchaseConcurrency = TICKET_PURCHASE_HTTP_CONCURRENCY,
+  activityConcurrency = POST_CREATE_ACTIVITY_CONCURRENCY,
+} = {}) {
+  const normalized = payload.postCreateActivity || {};
+  if (normalized.enabled === false) {
+    return {
+      ok: true,
+      eventId: String(payload.eventId),
+      eventSlug: payload.eventSlug,
+      postCreateActivity: { applied: [], skipped: [{ section: 'postCreateActivity', reason: 'disabled' }], warnings: [] },
+    };
+  }
+
+  const base = String(payload.baseUrl).replace(/\/$/, '');
+  const eventId = String(payload.eventId);
+  const eventSlug = String(payload.eventSlug);
+
+  return withAdminSession({
+    fetchImpl, baseUrl: base, adminEmail: payload.adminEmail, adminPassword: payload.adminPassword,
+    organizationId: payload.organizationId, allowlist, sessionPool, sessionDir,
+  }, async (entry) => {
+    const session = entry.session;
+    await ensureActiveEvent(entry, eventId);
+
+    const applied = [];
+    const skipped = [];
+    const warnings = [];
+
+    // 1. Ticket purchases over HTTP (API + Direct Stripe)
+    if (normalized.ticketPurchases?.enabled !== false) {
+      const resolvedTarget = resolvePostCreatePurchaseTarget(normalized, payload.ticketPages);
+      if (resolvedTarget.warning && !resolvedTarget.targetConfig) {
+        skipped.push({ section: 'ticketPurchase', reason: resolvedTarget.warning });
+        warnings.push({ section: 'ticketPurchase', message: resolvedTarget.warning });
+      } else {
+        const paymentSupport = resolveTicketPurchasePaymentSupport(resolvedTarget.pageConfig);
+        const executionPlan = buildTicketPurchaseExecutionPlan(normalized.ticketPurchases);
+        const supportedPlan = executionPlan.filter((m) => paymentSupport[m] !== false);
+        const skippedMethods = executionPlan.filter((m) => paymentSupport[m] === false);
+        if (skippedMethods.length > 0) {
+          const counts = skippedMethods.reduce((acc, m) => { acc[m] = (acc[m] || 0) + 1; return acc; }, {});
+          for (const [method, count] of Object.entries(counts)) {
+            warnings.push({
+              section: 'ticketPurchase',
+              formName: resolvedTarget.formName,
+              target: resolvedTarget.targetLabel,
+              message: `Skipped ${count} ${method.replace('_', ' ')} purchase(s) because that payment method is not enabled on the selected ticket page.`,
+            });
+          }
+        }
+
+        if (supportedPlan.length > 0) {
+          const formName = resolvedTarget.formName || 'tix';
+          const directPublicUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}`;
+          let publicUrl = directPublicUrl;
+          let publicResp = await session.request('GET', directPublicUrl);
+          if (publicResp.status >= 400) {
+            const modifyResp = await session.request('GET', `${base}/admin/modify_tickets.php?form_name=${encodeURIComponent(formName)}`);
+            const launchUrl = scrapeLaunchTicketUrl(modifyResp.body, base);
+            if (launchUrl) {
+              publicUrl = launchUrl;
+              publicResp = await session.request('GET', launchUrl);
+            }
+          }
+          if (publicResp.status >= 400) {
+            throw new Error(`Public ticket page returned HTTP ${publicResp.status} for ${formName}.`);
+          }
+          const snapshot = scrapePublicTicketFormSnapshot(publicResp.body, publicResp.url || publicUrl);
+          if (!snapshot.organizationId || !snapshot.eventId) {
+            throw new Error(`Could not resolve Stripe ticket form metadata from HTML for ${formName}.`);
+          }
+
+          const donationFlags = assignDonationFlags(supportedPlan, normalized.ticketPurchases?.donationPurchaseCount);
+          const needsDonationCheckout = donationFlags.some(Boolean) && snapshot.hasDonationSection;
+          if (needsDonationCheckout) {
+            throw new Error('Donation-bearing credit-card ticket purchases are not enabled on the HTTP path yet.');
+          }
+
+          const hasCreditCard = supportedPlan.includes('credit_card');
+          const publishableKey = hasCreditCard
+            ? await getCachedStripePublishableKey(session, base, snapshot.organizationId)
+            : null;
+
+          const validateUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}/validate`;
+          const storeUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}`;
+
+          const results = await mapWithConcurrency(supportedPlan, purchaseConcurrency, async (paymentMethod, purchaseIndex) => {
+            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseIndex);
+            const addDonation = donationFlags[purchaseIndex] === true;
+            const donationWarning = (addDonation && !snapshot.hasDonationSection)
+              ? 'Donation was requested, but no donation section was available on the public ticket page. Completed credit-card ticket purchase without donation via direct Stripe.'
+              : null;
+            try {
+              const outcome = await withRetry(async () => {
+                const { purchaser, purchaseType, unitCount, expectedGuests, guestSeeds } = buildTicketPurchaseSeedData(
+                  normalized,
+                  purchaseTarget,
+                  purchaseIndex,
+                );
+                const snapshotTargets = snapshot.targets?.[purchaseType] || [];
+                const snapshotTarget = snapshotTargets[purchaseTarget.targetIndex] || snapshotTargets[0] || null;
+                if (!snapshotTarget) {
+                  throw new Error(`No ${purchaseType} ticket element found at index ${purchaseTarget.targetIndex}`);
+                }
+                const paymentMethodId = PAYMENT_METHOD_IDS[paymentMethod] || PAYMENT_METHOD_IDS.check;
+                const requestData = buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount);
+
+                const valResp = await session.request('POST', validateUrl, { json: requestData });
+                if (valResp.status >= 400) {
+                  throw new Error(`HTTP ticket purchase failed at validate (HTTP ${valResp.status}): ${String(valResp.body).slice(0, 400)}`);
+                }
+
+                let paymentIntentId = false;
+                let via = 'http-api';
+                if (paymentMethod === 'credit_card') {
+                  via = 'http-direct-stripe';
+                  const intentResp = await session.request(
+                    'POST',
+                    `${base}/app/public/api/stripe/v3/organizations/${snapshot.organizationId}/events/${snapshot.eventId}/create-payment`,
+                    {
+                      json: {
+                        amount: requestData.total,
+                        offSession: false,
+                        metadata: {
+                          first_name: purchaser.firstName,
+                          last_name: purchaser.lastName,
+                          address: purchaser.address || '',
+                          city: purchaser.city || '',
+                          state: purchaser.state || '',
+                          zip: purchaser.postalCode || '',
+                          email: purchaser.email,
+                          phone: purchaser.phone,
+                        },
+                        createCustomer: true,
+                        setupFutureUsage: 'off_session',
+                        captureMethod: 'manual',
+                      },
+                    },
+                  );
+                  const intentBody = parseJsonSafe(intentResp.body);
+                  if (intentResp.status >= 400 || !intentBody?.paymentIntentId || !intentBody?.clientSecretId) {
+                    throw new Error(`Direct Stripe payment intent failed (HTTP ${intentResp.status}): ${String(intentResp.body).slice(0, 400)}`);
+                  }
+
+                  const pm = await postStripeApi(fetchImpl, 'https://api.stripe.com/v1/payment_methods', publishableKey, {
+                    type: 'card',
+                    'card[number]': '4242424242424242',
+                    'card[exp_month]': '12',
+                    'card[exp_year]': '2035',
+                    'card[cvc]': '123',
+                    'billing_details[name]': `${purchaser.firstName} ${purchaser.lastName}`.trim(),
+                    'billing_details[email]': purchaser.email,
+                    'billing_details[phone]': purchaser.phone,
+                    'billing_details[address][line1]': purchaser.address,
+                    'billing_details[address][city]': purchaser.city,
+                    'billing_details[address][state]': purchaser.state,
+                    'billing_details[address][postal_code]': purchaser.postalCode,
+                    'billing_details[address][country]': 'US',
+                  });
+
+                  const confirmed = await postStripeApi(
+                    fetchImpl,
+                    `https://api.stripe.com/v1/payment_intents/${intentBody.paymentIntentId}/confirm`,
+                    publishableKey,
+                    {
+                      client_secret: intentBody.clientSecretId,
+                      payment_method: pm.id,
+                      return_url: ticketPagePublicUrl(base, eventSlug, formName),
+                    },
+                  );
+                  const status = String(confirmed?.status || '');
+                  if (!['requires_capture', 'succeeded', 'processing'].includes(status)) {
+                    throw new Error(`Direct Stripe confirm returned unexpected status: ${status || 'unknown'}`);
+                  }
+                  paymentIntentId = intentBody.paymentIntentId;
+                }
+
+                const storeResp = await session.request('POST', storeUrl, {
+                  json: paymentIntentId ? { ...requestData, paymentIntentId } : requestData,
+                });
+                if (storeResp.status >= 400) {
+                  throw new Error(`HTTP ticket purchase failed at store (HTTP ${storeResp.status}): ${String(storeResp.body).slice(0, 400)}`);
+                }
+
+                return {
+                  purchaser,
+                  guestCount: requestData.guests.length ?? expectedGuests,
+                  via,
+                  donationApplied: false,
+                  warning: donationWarning,
+                };
+              }, { attempts: 3 });
+
+              return {
+                applied: {
+                  section: 'ticketPurchase',
+                  formName,
+                  target: purchaseTarget.targetLabel,
+                  paymentMethod,
+                  via: outcome.via,
+                  purchaserEmail: outcome.purchaser.email,
+                  guests: outcome.guestCount,
+                  donation: outcome.donationApplied ? normalized.ticketPurchases.donationAmount : 0,
+                },
+                warning: outcome.warning ? {
+                  section: 'ticketPurchase',
+                  formName,
+                  target: purchaseTarget.targetLabel,
+                  message: outcome.warning,
+                } : null,
+              };
+            } catch (error) {
+              return {
+                warning: {
+                  section: 'ticketPurchase',
+                  formName,
+                  target: purchaseTarget.targetLabel,
+                  message: `Purchase ${purchaseIndex + 1} failed: ${error.message}`,
+                },
+                skipped: {
+                  section: 'ticketPurchase',
+                  formName,
+                  target: purchaseTarget.targetLabel,
+                  reason: `purchase ${purchaseIndex + 1} failed`,
+                },
+              };
+            }
+          });
+
+          for (const r of results) {
+            if (r?.applied) applied.push(r.applied);
+            if (r?.warning) warnings.push(r.warning);
+            if (r?.skipped) skipped.push(r.skipped);
+          }
+        }
+      }
+    } else {
+      skipped.push({ section: 'ticketPurchase', reason: 'disabled' });
+    }
+
+    const eligibleBidders = (Array.isArray(payload.bidders) ? payload.bidders : []).filter((b) => Number(b?.id) > 0);
+    const auctionItems = filterPostCreateAuctionItems(payload.items, normalized.auctionActivity);
+    const donationItems = filterPostCreateDonationItems(payload.items);
+    const bidderPool = createHttpBidderSessionPool({ fetchImpl, adminSession: session, base, eventSlug, allowlist });
+
+    // 2. Auction bids (sequential per item, concurrent across distinct items)
+    if (normalized.auctionActivity?.enabled) {
+      if (eligibleBidders.length === 0) {
+        skipped.push({ section: 'auctionActivity', reason: 'no bidders available for impersonation' });
+      } else if (auctionItems.length === 0) {
+        skipped.push({ section: 'auctionActivity', reason: 'no eligible silent/live items were created' });
+      } else {
+        const fastCount = Math.max(0, Number(normalized.auctionActivity.bidCount) || 0);
+        const maxCount = Math.max(0, Number(normalized.auctionActivity.maxBidCount) || 0);
+        const pools = buildAuctionActivityPools(eligibleBidders, auctionItems, fastCount + maxCount);
+        const activeBidders = pools.activeBidders.length ? pools.activeBidders : eligibleBidders;
+        const hotItems = pools.hotItems.length ? pools.hotItems : auctionItems;
+
+        const itemBidCounts = new Map();
+        const itemBidderHistory = new Map();
+        const lastBidderByItem = new Map();
+        const itemState = new Map();
+        const bucketsByItem = new Map();
+
+        const scheduleBid = (type) => {
+          const item = hotItems
+            .map((it) => ({ item: it, count: itemBidCounts.get(String(it.id)) || 0 }))
+            .sort((a, b) => a.count - b.count)[0]?.item;
+          const bidder = chooseBidderForAuctionItem(activeBidders, item?.id, itemBidderHistory, lastBidderByItem);
+          if (!item || !bidder) return;
+          const key = String(item.id);
+          const inc = Math.max(1, Number(item.bid_increment) || 1);
+          const current = itemState.get(key) || Math.max(Number(item.starting_bid) || inc, inc);
+          const amount = current;
+          const maxAmount = type === 'max' ? amount + (inc * randomIntInclusive(2, 5)) : null;
+          itemState.set(key, (maxAmount || amount) + inc);
+          itemBidCounts.set(key, (itemBidCounts.get(key) || 0) + 1);
+          if (!itemBidderHistory.has(key)) itemBidderHistory.set(key, new Set());
+          itemBidderHistory.get(key).add(String(bidder.id));
+          lastBidderByItem.set(key, String(bidder.id));
+          if (!bucketsByItem.has(key)) bucketsByItem.set(key, []);
+          bucketsByItem.get(key).push({ item, bidder, type, amount, maxAmount });
+        };
+
+        for (let i = 0; i < fastCount; i += 1) scheduleBid('fast');
+        for (let i = 0; i < maxCount; i += 1) scheduleBid('max');
+
+        const bucketResults = await mapWithConcurrency([...bucketsByItem.values()], activityConcurrency, async (bucket) => {
+          const localApplied = [];
+          const localWarnings = [];
+          for (const step of bucket) {
+            try {
+              const { requester, csrfToken } = await bidderPool.get(step.bidder.id);
+              const bidResp = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/auction/bids/${step.item.id}`, {
+                json: step.maxAmount
+                  ? { type: 'max_bid', amount: step.amount, max_amount: step.maxAmount }
+                  : { type: 'fast_bid', amount: step.amount },
+                headers: bidappJsonHeaders(csrfToken),
+              });
+              if (bidResp.status >= 400) {
+                throw new Error(String(bidResp.body || `HTTP ${bidResp.status}`).slice(0, 300));
+              }
+              localApplied.push({
+                section: 'auctionActivity',
+                mode: step.type === 'max' ? 'maxBid' : 'bid',
+                bidder: buildBidderDisplayName(step.bidder),
+                item: step.item.item_name || `Item ${step.item.id}`,
+                amount: step.amount,
+                maxAmount: step.maxAmount,
+              });
+            } catch (error) {
+              localWarnings.push({
+                section: 'auctionActivity',
+                bidder: buildBidderDisplayName(step.bidder),
+                item: step.item.item_name || `Item ${step.item.id}`,
+                message: `Bid failed: ${error.message}`,
+              });
+              bidderPool.discard(step.bidder.id);
+            }
+          }
+          return { localApplied, localWarnings };
+        });
+
+        for (const br of bucketResults) {
+          applied.push(...br.localApplied);
+          warnings.push(...br.localWarnings);
+        }
+      }
+    }
+
+    // 3. Donation activity (concurrent)
+    if (normalized.donationActivity?.enabled) {
+      if (eligibleBidders.length === 0) {
+        skipped.push({ section: 'donationActivity', reason: 'no bidders available for impersonation' });
+      } else if (donationItems.length === 0) {
+        skipped.push({ section: 'donationActivity', reason: 'no donation items were created' });
+      } else {
+        const donationCount = Math.max(0, Number(normalized.donationActivity.donationCount) || 0);
+        const donationTasks = Array.from({ length: donationCount }, (_, idx) => ({
+          bidder: eligibleBidders[idx % eligibleBidders.length],
+          item: donationItems[idx % donationItems.length],
+          amount: randomIntInclusive(
+            Math.max(1, Number(normalized.donationActivity.amountMin) || 1),
+            Math.max(1, Number(normalized.donationActivity.amountMax) || 1),
+          ),
+          isAnonymous: Math.random() * 100 < (Number(normalized.donationActivity.anonymousRate) || 0),
+        }));
+
+        const donResults = await mapWithConcurrency(donationTasks, activityConcurrency, async (task) => {
+          try {
+            const { requester, csrfToken } = await bidderPool.get(task.bidder.id);
+            const r = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/donate/${task.item.id}`, {
+              json: {
+                one_time_amount: task.amount,
+                recurring_amount: 0,
+                is_anonymous: task.isAnonymous,
+                admin_fee_opt_out: false,
+                hide_notes: true,
+                notes: '',
+              },
+              headers: bidappJsonHeaders(csrfToken),
+            });
+            if (r.status >= 400) {
+              throw new Error(String(r.body || `HTTP ${r.status}`).slice(0, 300));
+            }
+            return {
+              applied: {
+                section: 'donationActivity',
+                bidder: buildBidderDisplayName(task.bidder),
+                item: task.item.item_name || `Donation ${task.item.id}`,
+                amount: task.amount,
+                anonymous: task.isAnonymous,
+              },
+            };
+          } catch (error) {
+            bidderPool.discard(task.bidder.id);
+            return {
+              warning: {
+                section: 'donationActivity',
+                bidder: buildBidderDisplayName(task.bidder),
+                item: task.item.item_name || `Donation ${task.item.id}`,
+                message: `Donation failed: ${error.message}`,
+              },
+            };
+          }
+        });
+        for (const dr of donResults) {
+          if (dr?.applied) applied.push(dr.applied);
+          if (dr?.warning) warnings.push(dr.warning);
+        }
+      }
+    }
+
+    // 4. Butler checkouts (pure HTTP)
+    if (normalized.butlerCheckouts?.enabled) {
+      const perTypeEntries = Object.entries(normalized.butlerCheckouts.perType || {}).filter(([, count]) => Number(count) > 0);
+      if (eligibleBidders.length === 0) {
+        skipped.push({ section: 'butlerCheckouts', reason: 'no seeded bidders to check out' });
+      } else if (!perTypeEntries.length) {
+        skipped.push({ section: 'butlerCheckouts', reason: 'no checkout counts configured' });
+      } else {
+        const asPage = await session.request('GET', `${base}/admin/auction_settings.php?expand=payments`);
+        const typeIds = scrapeCustomPaymentTypeRows(asPage.body);
+        const butlerPage = await session.request('GET', `${base}/butler/event-utilities.php`);
+        const csrfToken = scrapeCsrfMeta(butlerPage.body);
+        if (!csrfToken) {
+          warnings.push({ section: 'butlerCheckouts', message: 'setup failed: could not read Butler CSRF token' });
+          skipped.push({ section: 'butlerCheckouts', reason: 'setup failed (see warnings)' });
+        } else {
+          const { plan, warnings: planWarnings } = buildButlerCheckoutPlan(normalized.butlerCheckouts.perType, typeIds, eligibleBidders.length);
+          warnings.push(...planWarnings);
+          if (!plan.length) {
+            skipped.push({ section: 'butlerCheckouts', reason: 'no matching custom payment types on the event' });
+          } else {
+            const queue = [...eligibleBidders];
+            for (const planEntry of plan) {
+              let done = false;
+              while (queue.length && !done) {
+                const bidder = queue.shift();
+                try {
+                  const sumResp = await session.request('POST', `${base}/ajax/butler/event-utilities.php`, {
+                    form: { action: 'get-bidder-by-id', csrf: csrfToken, bidder_id: String(bidder.id) },
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                  });
+                  const sumBody = parseJsonSafe(sumResp.body);
+                  const winning = sumBody?.bidder?.winning || {};
+                  const hasWinning = ((winning.before_closing?.length || 0) + (winning.after_closing?.length || 0)) > 0;
+                  if (!hasWinning || sumBody?.bidder?.checkout_queue_exists) continue;
+
+                  const pageResp = await session.request('POST', `${base}/butler/checkout.php`, {
+                    form: { csrf: csrfToken, 'bidder-id': String(bidder.id), loc: 'butler' },
+                  });
+                  const scraped = scrapeButlerCheckoutHtml(pageResp.body);
+                  if (scraped.queued || !scraped.rows.length) continue;
+
+                  const postData = buildButlerCheckoutPostData({
+                    csrfToken,
+                    bidderId: bidder.id,
+                    scraped,
+                    customPaymentTypeId: planEntry.typeId,
+                  });
+                  const coResp = await session.request('POST', `${base}/ajax/butler/checkout.php`, {
+                    form: postData,
+                    headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrfToken },
+                  });
+                  const coBody = parseJsonSafe(coResp.body);
+                  if (coResp.status < 400 && coBody?.success) {
+                    applied.push({
+                      section: 'butlerCheckouts',
+                      bidder: buildBidderDisplayName(bidder),
+                      paymentType: planEntry.typeName,
+                      total: postData.totalAmount,
+                    });
+                    done = true;
+                  } else {
+                    warnings.push({
+                      section: 'butlerCheckouts',
+                      bidder: buildBidderDisplayName(bidder),
+                      paymentType: planEntry.typeName,
+                      message: coBody?.message || `HTTP ${coResp.status}`,
+                    });
+                  }
+                } catch (error) {
+                  warnings.push({
+                    section: 'butlerCheckouts',
+                    bidder: buildBidderDisplayName(bidder),
+                    paymentType: planEntry.typeName,
+                    message: error.message,
+                  });
+                }
+              }
+              if (!done) {
+                warnings.push({
+                  section: 'butlerCheckouts',
+                  paymentType: planEntry.typeName,
+                  message: 'no remaining bidders with unpaid winning bids',
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!applied.length && !skipped.length) {
+      skipped.push({ section: 'postCreateActivity', reason: 'no configured activity was applied' });
+    }
+
+    return {
+      ok: true,
+      eventId,
+      eventSlug,
+      postCreateActivity: { applied, skipped, warnings },
+    };
+  });
+}
+
 module.exports = {
   createJar,
   createSessionPool,
@@ -1109,11 +1879,17 @@ module.exports = {
   scrapeLoginForm,
   scrapeOrgForm,
   scrapeFormValues,
+  scrapePublicTicketFormSnapshot,
+  scrapeLaunchTicketUrl,
+  scrapeCustomPaymentTypeRows,
+  scrapeButlerCheckoutHtml,
   adminLogin,
   httpCreateEvent,
   httpApplyAuctionSettings,
   httpApplyTicketPages,
   httpApplyPostItemConfig,
+  httpApplyPostCreateActivity,
+  stripePublishableKeyCache,
   scrapeCsrfMeta,
   scrapeTicketFormId,
   toDateOnly,

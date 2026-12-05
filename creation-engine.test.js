@@ -9,6 +9,7 @@ const originalBrowserFallbackApplyPostItemConfig = model.browserFallbackApplyPos
 const originalBrowserFallbackApplyPostCreateActivity = model.browserFallbackApplyPostCreateActivity;
 const originalHttpCreateEvent = model.httpCreateEvent;
 const originalHttpApplyPostItemConfig = model.httpApplyPostItemConfig;
+const originalHttpApplyPostCreateActivity = model.httpApplyPostCreateActivity;
 
 // ── helpers ────────────────────────────────────────────────────────────
 
@@ -70,6 +71,7 @@ test.beforeEach(() => {
   // ponytail: default stubs so no test hits the real local proxy
   model.httpCreateEvent = async () => { throw new Error('http create stubbed off'); };
   model.httpApplyPostItemConfig = async () => ({ ok: true, postItemConfig: { applied: [], skipped: [], warnings: [] } });
+  model.httpApplyPostCreateActivity = async () => ({ ok: true, postCreateActivity: { applied: [], skipped: [], warnings: [] } });
 });
 
 test.afterEach(() => {
@@ -80,6 +82,7 @@ test.afterEach(() => {
   model.browserFallbackApplyPostCreateActivity = originalBrowserFallbackApplyPostCreateActivity;
   model.httpCreateEvent = originalHttpCreateEvent;
   model.httpApplyPostItemConfig = originalHttpApplyPostItemConfig;
+  model.httpApplyPostCreateActivity = originalHttpApplyPostCreateActivity;
   engine.setHostedEventRouteStatus({
     environment: {
       id: 'dev2',
@@ -1084,4 +1087,34 @@ test('createEvent uses HTTP admin create even when auctionSettings and ticketPag
   assert.equal(capturedPayload.ticketPages.enabled, true);
   assert.ok(logs.some((l) => l.tag === 'settings' && l.msg.includes('HTTP admin auction settings: 1 applied')));
   assert.ok(logs.some((l) => l.tag === 'ticket-pages' && l.msg.includes('HTTP admin ticket pages: 1 applied')));
+});
+
+test('createEvent tries HTTP post-create activity first and falls back to browser only on throw', async () => {
+  let httpCalls = 0;
+  let browserCalls = 0;
+  model.httpCreateEvent = async () => ({ ok: true, eventId: '8001', eventSlug: 'pca', adminUrl: 'https://cbodev2.com/events/pca' });
+  model.httpApplyPostCreateActivity = async () => {
+    httpCalls += 1;
+    return { ok: true, postCreateActivity: { applied: [{ section: 'ticketPurchase' }], skipped: [], warnings: [] } };
+  };
+  model.browserFallbackApplyPostCreateActivity = async () => {
+    browserCalls += 1;
+    return { ok: true, postCreateActivity: { applied: [], skipped: [], warnings: [] } };
+  };
+
+  const config = {
+    api: { env: 'dev2', organizationId: '2716', orgToken: 'tok', proxyUrl: 'http://localhost:9999/proxy', adminEmail: 'a@b.c', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'PCA', slug: 'pca', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: { enabled: true },
+  };
+  const recipe = model.buildRecipe(config);
+  await engine.createEvent(config, recipe, noopProgress());
+  assert.equal(httpCalls, 1);
+  assert.equal(browserCalls, 0);
+
+  model.httpApplyPostCreateActivity = async () => { throw new Error('unsupported donation checkout'); };
+  await engine.createEvent(config, recipe, noopProgress());
+  assert.equal(browserCalls, 1);
 });

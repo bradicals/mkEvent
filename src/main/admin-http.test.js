@@ -486,3 +486,153 @@ test('httpCreateEvent creates ticket pages, settings, records, custom questions,
   assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/custom-questions.php') && String(c.body).includes('answer=Veg')));
   assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/modify-tickets.php') && String(c.body).includes('selectable_id=901')));
 });
+
+const {
+  scrapePublicTicketFormSnapshot,
+  scrapeCustomPaymentTypeRows,
+  scrapeButlerCheckoutHtml,
+  httpApplyPostCreateActivity,
+  stripePublishableKeyCache,
+} = require('./admin-http.cjs');
+
+test('scrapePublicTicketFormSnapshot parses server-rendered ticket, question, and donation markup', () => {
+  const html = `
+    <div id="stripe-payment-form" class="stripe-elements-form" data-event-id="5677" data-organization-id="2716"></div>
+    <article class="ticket-container">
+      <input type="text" class="counter" data-name="Blah" data-current="0" data-quantity="1" data-type="individual" data-id="9755" data-price="100.00" data-selections="[]" />
+      <select class="custom-question" data-id="88"><option value="">Pick</option><option value="Chicken">Chicken</option></select>
+    </article>
+    <article class="ticket-container">
+      <input type="text" class="counter" data-name="Gold" data-current="0" data-quantity="8" data-type="sponsor" data-id="5224" data-price="500.00" />
+    </article>
+    <article class="ticket-container">
+      <input type="text" class="donation-amount" data-name="Cash Donation" data-type="donation" data-id="561797" />
+    </article>
+  `;
+  const snap = scrapePublicTicketFormSnapshot(html, 'https://cbodev2.com/app/public/bidapp/freshiefresh/tickets/tix');
+  assert.equal(snap.organizationId, '2716');
+  assert.equal(snap.eventId, '5677');
+  assert.equal(snap.targets.individual.length, 1);
+  assert.equal(snap.targets.individual[0].dataset.id, '9755');
+  assert.equal(snap.targets.individual[0].dataset.price, '100.00');
+  assert.deepEqual(snap.targets.individual[0].questions, [{ questionId: '88', answer: 'Chicken' }]);
+  assert.equal(snap.targets.sponsor.length, 1);
+  assert.equal(snap.hasDonationSection, true);
+  assert.equal(snap.donations[0].dataset.id, '561797');
+});
+
+test('scrapeCustomPaymentTypeRows and scrapeButlerCheckoutHtml parse server-rendered admin rows', () => {
+  const asHtml = `<div class="custom-payment-type-row" data-id="42"><input name="custom-payment-type" value="Venmo"></div>`;
+  const map = scrapeCustomPaymentTypeRows(asHtml);
+  assert.deepEqual(map.get('venmo'), { id: '42', name: 'Venmo' });
+
+  const coHtml = `
+    <input name="first-name" value="Alice"><input name="last-name" value="Smith">
+    <input name="fmv-amount" value="50"><input name="bid-amount" value="100"><input name="donation-amount" value="25">
+    <input type="checkbox" class="item-row" checked data-item-id="11" data-bid-id="99" data-sub-total="100" data-tax-amount="5" data-type-id="10">
+    <input type="checkbox" id="credit-card-fees" class="item-row" checked data-sub-total="3.5">
+  `;
+  const scraped = scrapeButlerCheckoutHtml(coHtml);
+  assert.equal(scraped.firstName, 'Alice');
+  assert.equal(scraped.rows.length, 1);
+  assert.equal(scraped.rows[0].itemId, '11');
+  assert.equal(scraped.rows[0].subTotal, 100);
+});
+
+test('httpApplyPostCreateActivity runs non-donation tickets (cached Stripe key), bids, donations, and butler checkouts over HTTP', async () => {
+  stripePublishableKeyCache.clear();
+  let stripeKeyFetches = 0;
+  let bidPosts = 0;
+  let donationPosts = 0;
+  let butlerCheckouts = 0;
+  let ticketStorePosts = 0;
+  const bidderTokens = new Set();
+
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix')) {
+      if ((opts.method || 'GET') === 'GET') {
+        return res({
+          status: 200,
+          body: `<div id="stripe-payment-form" data-organization-id="2518" data-event-id="4591"></div>
+                 <article class="ticket-container"><input class="counter" data-name="GA" data-type="individual" data-id="901" data-price="100.00" data-quantity="1" /></article>`,
+        });
+      }
+      ticketStorePosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix/validate')) return res({ status: 200, body: JSON.stringify({ valid: true }) });
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2518/key')) {
+      stripeKeyFetches += 1;
+      return res({ status: 200, body: JSON.stringify({ publicKey: 'pk_test_123' }) });
+    }
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2518/events/4591/create-payment')) {
+      return res({ status: 200, body: JSON.stringify({ paymentIntentId: 'pi_1', clientSecretId: 'pi_1_secret' }) });
+    }
+    if (url === 'https://api.stripe.com/v1/payment_methods') return res({ status: 200, body: JSON.stringify({ id: 'pm_1' }) });
+    if (url === 'https://api.stripe.com/v1/payment_intents/pi_1/confirm') return res({ status: 200, body: JSON.stringify({ status: 'requires_capture' }) });
+    if (url.endsWith('/ajax/admin/manage-bidders.php')) {
+      const m = String(opts.body).match(/bidderId=(\d+)/);
+      bidderTokens.add(m[1]);
+      return res({ status: 200, body: JSON.stringify({ success: true, token: `tok_${m[1]}` }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/login-as-bidder')) {
+      return res({ status: 200, setCookie: ['XSRF-TOKEN=bidder-csrf; Path=/'], body: 'ok' });
+    }
+    if (url.includes('/app/public/bidapp/qaev/auction/bids/')) {
+      assert.equal(opts.headers['X-CSRF-TOKEN'], 'bidder-csrf');
+      bidPosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.includes('/app/public/bidapp/qaev/donate/')) {
+      donationPosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.includes('/admin/auction_settings.php')) {
+      return res({ status: 200, body: `<div class="custom-payment-type-row" data-id="77"><input name="custom-payment-type" value="Venmo"></div>` });
+    }
+    if (url.endsWith('/ajax/butler/event-utilities.php')) {
+      return res({ status: 200, body: JSON.stringify({ bidder: { winning: { before_closing: [{ id: 1 }] }, checkout_queue_exists: false } }) });
+    }
+    if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="BUTLER_CSRF">' });
+    if (url.endsWith('/ajax/butler/checkout.php')) {
+      butlerCheckouts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/butler/checkout.php')) {
+      return res({ status: 200, body: `<input name="first-name" value="Pat"><input name="last-name" value="Lee"><input type="checkbox" class="item-row" checked data-item-id="501" data-bid-id="1" data-sub-total="50" data-tax-amount="0" data-type-id="10">` });
+    }
+    return res({ status: 404 });
+  });
+
+  const out = await httpApplyPostCreateActivity({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    eventId: '4591', eventSlug: 'qaev',
+    ticketPages: {
+      enabled: true,
+      pages: [{ formName: 'tix', settings: { check: true, creditCard: true }, individualTickets: [{ name: 'GA', price: 100, ticketsPerPurchase: 1 }] }],
+    },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, pageIndex: 0, targetMode: 'specific', targetType: 'individual-ticket', targetIndex: 0, quantity: 1, paymentMix: { check: 1, credit_card: 2 } },
+      auctionActivity: { enabled: true, bidCount: 3, maxBidCount: 1, includeSilent: true, includeLive: true },
+      donationActivity: { enabled: true, donationCount: 2, amountMin: 25, amountMax: 50, anonymousRate: 0 },
+      butlerCheckouts: { enabled: true, perType: { Venmo: 1 } },
+    },
+    bidders: [{ id: 101, first_name: 'A', last_name: 'One' }, { id: 102, first_name: 'B', last_name: 'Two' }],
+    items: [
+      { id: 501, item_name: 'Silent 1', item_type_id: 10, starting_bid: 25, bid_increment: 5 },
+      { id: 502, item_name: 'Live 1', item_type_id: 20, starting_bid: 50, bid_increment: 10 },
+      { id: 503, item_name: 'Donate 1', item_type_id: 30 },
+    ],
+  }, { fetchImpl, allowlist: new Set(['cbotriage.bid']) });
+
+  assert.equal(out.ok, true);
+  assert.equal(out.postCreateActivity.warnings.length, 0);
+  assert.equal(ticketStorePosts, 3);
+  assert.equal(stripeKeyFetches, 1, 'Stripe publishable key should be cached across multiple CC purchases');
+  assert.equal(bidPosts, 4);
+  assert.equal(donationPosts, 2);
+  assert.equal(butlerCheckouts, 1);
+  assert.equal(out.postCreateActivity.applied.length, 10);
+});

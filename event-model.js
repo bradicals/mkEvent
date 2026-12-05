@@ -1833,6 +1833,16 @@
     throw new Error(data?.message || data?.error || `HTTP post-item config failed with HTTP ${response.status}`);
   }
 
+  async function httpApplyPostCreateActivity(proxyUrl, payload) {
+    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-create-activity-http'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
+    });
+    let data;
+    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP post-create activity failed with HTTP ${response.status}`); }
+    if (response.ok && data?.ok) return data;
+    throw new Error(data?.message || data?.error || `HTTP post-create activity failed with HTTP ${response.status}`);
+  }
+
   async function browserFallbackApplyPostCreateActivity(proxyUrl, payload) {
     const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-create-activity'), {
       method: 'POST',
@@ -1872,6 +1882,7 @@
     browserFallbackCreateEvent,
     httpCreateEvent,
     httpApplyPostItemConfig,
+    httpApplyPostCreateActivity,
     buildPublicEventUrl,
     buildRecipe,
     environmentPatch,

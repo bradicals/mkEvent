@@ -341,3 +341,31 @@ test('POST /fallback/post-item-config-http returns 400 when required field is mi
     assert.ok(json.message.includes('Missing'));
   });
 });
+
+test('POST /fallback/post-create-activity-http dispatches to runHttpAdmin and validates eventSlug', async () => {
+  const stub = async (action, payload) => ({ ok: true, action, eventId: payload.eventId, eventSlug: payload.eventSlug, postCreateActivity: { applied: [], skipped: [], warnings: [] } });
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const okRes = await fetch(`${proxyBase}/fallback/post-create-activity-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2518',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591', eventSlug: 'qaev',
+      }),
+    });
+    const okJson = await okRes.json();
+    assert.strictEqual(okRes.status, 200);
+    assert.strictEqual(okJson.action, 'post-create-activity-http');
+    assert.strictEqual(okJson.eventSlug, 'qaev');
+
+    const badRes = await fetch(`${proxyBase}/fallback/post-create-activity-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2518',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591',
+      }),
+    });
+    assert.strictEqual(badRes.status, 400);
+  });
+});

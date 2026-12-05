@@ -27,6 +27,7 @@ const FALLBACK_REQUIRED = {
   'post-create-activity': ['baseUrl', 'organizationId', 'browser', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
   'create-event-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'event'],
   'post-item-config-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId'],
+  'post-create-activity-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
 };
 
 function redactSensitive(value) {
