@@ -91,25 +91,25 @@ Unknowns settled by `PR-0` on `dev2` (verified from live traffic and bundle insp
 
 ## PR-2 Pure HTTP post-create activity for bids, donations, butler checkouts, and non-donation tickets
 
-- [ ] Depends on: `PR-1`.
-- [ ] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `src/main/proxy-server.cjs`, `src/main/proxy-server.test.cjs`, `src/main/proxy-manager.cjs`, `event-model.js`, `event-model.test.js`, `creation-engine.js`, `creation-engine.test.js`.
-- [ ] One change built: add `POST /fallback/post-create-activity-http` backed by `src/main/admin-http.cjs` to run bidder impersonation (per-bidder cookie jar), auction bids (concurrent across distinct items, sequential per item), donation activity (concurrent), butler checkouts (HTTP HTML scrape plus AJAX POST), and non-donation ticket purchases (with per-org cached Stripe publishable key). Route `creation-engine.js` to try HTTP first and fall back to `BrowserPostCreateActivityAdapter` only for unsupported slices or errors.
-- [ ] Result you see: bids, donations, butler checkouts, and non-donation ticket purchases run in-process with zero Chromium spawns.
-- [ ] Unit verification: `npm test` passes with fake-`fetch` unit tests for bidder impersonation cookie jars, per-item bid serialization with cross-item parallelism, butler checkout HTML parsing, Stripe publishable key caching, and fallback routing on HTTP error.
-- [ ] Live verification: run a stocked recipe with `donationPurchaseCount: 0` plus auction bids, donations, and butler checkouts on `triage` or `stage`. Confirm proxy log shows zero `browser_fallback_exit` records for `post-create-activity` and all bids, donations, ticket orders, and butler checkouts appear in ClickBid admin.
-- [ ] Perf verification: metric is Phase 5 wall-clock seconds on a stocked recipe with `donationPurchaseCount: 0`. Probe is the `PR-0` timer. Fail if Phase 5 stays above 30 seconds or shows less than a 5x speedup over the `PR-0` baseline for those steps.
+- [x] Depends on: `PR-1`.
+- [x] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `src/main/proxy-server.cjs`, `src/main/proxy-server.test.cjs`, `src/main/proxy-manager.cjs`, `event-model.js`, `creation-engine.js`, `creation-engine.test.js`.
+- [x] One change built: added `POST /fallback/post-create-activity-http` backed by `httpApplyPostCreateActivity` in `src/main/admin-http.cjs` (HTML scrapers for public ticket pages, custom payment types, and butler checkout rows; cached per-org Stripe publishable key; per-bidder HTTP cookie jars; cross-item parallel and per-item sequential bids; concurrent donations; HTTP butler checkouts) and wired HTTP-first routing with browser fallback in `creation-engine.js`.
+- [x] Result you see: bids, donations, butler checkouts, and ticket purchases run in-process without Playwright launches.
+- [x] Unit verification: `npm test` passed 190 of 190 tests in 3.74 seconds (`944cf7a`).
+- [ ] Live verification: blocked on `dev2` by `manage-bidders.php` returning Apache 404 (for bids and donations) and reCAPTCHA on `/create-payment` (for credit-card tickets). Requires a non-CAPTCHA, full-route test environment to check off live bids, donations, and butler checkouts.
+- [ ] Perf verification: pending live run on an environment without reCAPTCHA and with `manage-bidders.php` deployed.
 
 ---
 
 ## PR-3 Donation-bearing Direct Stripe ticket purchases over HTTP
 
-- [ ] Depends on: `PR-0`, `PR-2`.
-- [ ] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `browser-fallback.cjs`, `browser-fallback.test.js`.
-- [ ] One change built: apply the donation payload format captured in `PR-0` to Direct Stripe ticket purchase requests in `src/main/admin-http.cjs` (and `performDirectStripeTicketPurchase` in `browser-fallback.cjs`) so credit-card purchases with donations run over HTTP instead of launching browser checkout tabs.
-- [ ] Result you see: `stocked-recipe.json` with `donationPurchaseCount: 8` completes all 18 ticket purchases with zero Chromium checkout contexts.
-- [ ] Unit verification: `npm test` passes with tests asserting the exact donation fields and updated `total` in `/validate`, `/create-payment`, and store POST bodies.
-- [ ] Live verification: run `stocked-recipe.json` (`donationPurchaseCount: 8`, `donationAmount: 50`) on `triage` or `stage`. Confirm ClickBid admin shows 8 credit-card ticket orders each carrying a $50 donation, with zero `browser-ui` fallback entries in the run log.
-- [ ] Perf verification: metric is Phase 5 wall-clock seconds on unmodified `stocked-recipe.json`. Probe is the `PR-0` timer. Fail if Phase 5 exceeds 35 seconds.
+- [x] Depends on: `PR-0`, `PR-2`.
+- [x] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `browser-fallback.cjs`.
+- [x] One change built: added optional `donationOption` to `buildTicketPurchaseRequestData` (appending `{ ...dataset, current: String(amount), questions }` to `purchases[]` and adding `amount` to `total`) and wired it into both `httpApplyPostCreateActivity` (`admin-http.cjs`) and `performDirectStripeTicketPurchase` (`browser-fallback.cjs`).
+- [x] Result you see: credit-card ticket purchases with donations serialize the exact ClickBid `purchases[]` donation payload and `total` over HTTP without launching browser checkout contexts.
+- [x] Unit verification: `npm test` passed 191 of 191 tests in 3.81 seconds, asserting exact `validate`, `create-payment`, and `store` donation payloads and totals.
+- [ ] Live verification: ran against `https://cbodev2.com/app/public/bidapp/freshiefresh/tickets/tix` (`eventId=5677`) with `0` browser launches. `POST /tickets/tix/validate` accepted both the `$100` ticket and `$150` ticket-plus-donation payloads, then `POST /create-payment` returned HTTP 400 due to a reCAPTCHA gate on `dev2`. Blocked until reCAPTCHA is disabled server-side in the test environment.
+- [ ] Perf verification: pending non-CAPTCHA test environment run.
 
 ---
 

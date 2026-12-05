@@ -1014,12 +1014,23 @@ function buildTicketPurchaseSeedData(postCreateActivity, resolvedTarget, purchas
   };
 }
 
-function buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount) {
+function buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount, donationOption = null) {
   const purchaseObj = {
     ...cloneJson(snapshotTarget.dataset),
     current: String(snapshotTarget.purchaseType === 'underwriting' ? 1 : unitCount),
     questions: cloneJson(snapshotTarget.questions || []),
   };
+
+  const purchases = [purchaseObj];
+  let donationAmount = 0;
+  if (donationOption && donationOption.dataset && Number(donationOption.amount) > 0) {
+    donationAmount = Math.round(Number(donationOption.amount) * 100) / 100;
+    purchases.push({
+      ...cloneJson(donationOption.dataset),
+      current: String(donationAmount),
+      questions: cloneJson(donationOption.questions || []),
+    });
+  }
 
   const guests = guestSeeds.map((guest) => ({
     firstName: guest.firstName,
@@ -1032,7 +1043,7 @@ function buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, p
   }));
 
   const unitPrice = parseFloat(snapshotTarget.dataset.price) || 0;
-  const total = Math.round(unitPrice * Number(purchaseObj.current) * 100) / 100;
+  const total = Math.round(((unitPrice * Number(purchaseObj.current)) + donationAmount) * 100) / 100;
 
   return {
     registrant: {
@@ -1049,7 +1060,7 @@ function buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, p
       country: 'US',
     },
     copyGuestIndex: guests.length > 0 ? 0 : -1,
-    purchases: [purchaseObj],
+    purchases,
     guests,
     adminFeeOptOut: false,
     adminDiscount: 0,
@@ -1144,6 +1155,10 @@ async function getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName) {
         underwriting: Array.from(document.querySelectorAll('.underwriting-ticket-checkbox'))
           .map((checkbox) => buildTarget(checkbox, 'underwriting')),
       },
+      donations: Array.from(document.querySelectorAll('.donation-amount')).map((input) => ({
+        dataset: { ...input.dataset },
+        questions: extractQuestions(input.closest('.ticket-container')),
+      })),
       hasDonationSection: Boolean(document.querySelector(
         'section.donation .ticket-container, section.donation .donation-amount, .page.donation .ticket-container, .page.donation .donation-amount'
       )),
@@ -2287,7 +2302,7 @@ async function performApiTicketPurchase(page, baseUrl, eventSlug, postCreateActi
   };
 }
 
-async function performDirectStripeTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, purchaseOrdinal = 0) {
+async function performDirectStripeTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, purchaseOrdinal = 0, addDonation = false) {
   const purchase = postCreateActivity.ticketPurchases;
   const formName = resolvedTarget.formName;
   process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: preparing ${resolvedTarget.targetLabel} on ${formName}\n`);
@@ -2303,12 +2318,17 @@ async function performDirectStripeTicketPurchase(page, baseUrl, eventSlug, postC
     throw new Error(`No ${purchaseType} ticket element found at index ${resolvedTarget.targetIndex}`);
   }
 
+  const donationTarget = (addDonation && Array.isArray(snapshot.donations) && snapshot.donations[0])
+    ? { ...snapshot.donations[0], amount: Number(purchase?.donationAmount) || 0 }
+    : null;
+  const donationApplied = Boolean(donationTarget && donationTarget.amount > 0);
   const requestData = buildTicketPurchaseRequestData(
     snapshotTarget,
     purchaser,
     guestSeeds,
     PAYMENT_METHOD_IDS.credit_card,
     unitCount,
+    donationApplied ? donationTarget : null,
   );
   const validateUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}/validate`;
   const storeUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}`;
@@ -2377,7 +2397,7 @@ async function performDirectStripeTicketPurchase(page, baseUrl, eventSlug, postC
   return {
     purchaser,
     guestCount: requestData.guests.length ?? expectedGuests,
-    donationApplied: false,
+    donationApplied,
     warning: null,
     via: 'direct-stripe',
   };
@@ -2412,7 +2432,7 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
   if (addDonation && !snapshot.hasDonationSection) {
     donationWarning = 'Donation was requested, but no donation section was available on the public ticket page. Completed credit-card ticket purchase without donation via direct Stripe.';
   }
-  const shouldAttemptDirectStripe = !addDonation || Boolean(donationWarning);
+  const shouldAttemptDirectStripe = !addDonation || Boolean(donationWarning) || Boolean(snapshot.donations?.length);
 
   if (shouldAttemptDirectStripe) {
     try {
@@ -2423,6 +2443,7 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
         postCreateActivity,
         resolvedTarget,
         purchaseOrdinal,
+        Boolean(addDonation && !donationWarning),
       );
       if (donationWarning) {
         return { ...result, warning: donationWarning };

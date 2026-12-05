@@ -1446,11 +1446,6 @@ async function httpApplyPostCreateActivity(payload, {
           }
 
           const donationFlags = assignDonationFlags(supportedPlan, normalized.ticketPurchases?.donationPurchaseCount);
-          const needsDonationCheckout = donationFlags.some(Boolean) && snapshot.hasDonationSection;
-          if (needsDonationCheckout) {
-            throw new Error('Donation-bearing credit-card ticket purchases are not enabled on the HTTP path yet.');
-          }
-
           const hasCreditCard = supportedPlan.includes('credit_card');
           const publishableKey = hasCreditCard
             ? await getCachedStripePublishableKey(session, base, snapshot.organizationId)
@@ -1478,7 +1473,12 @@ async function httpApplyPostCreateActivity(payload, {
                   throw new Error(`No ${purchaseType} ticket element found at index ${purchaseTarget.targetIndex}`);
                 }
                 const paymentMethodId = PAYMENT_METHOD_IDS[paymentMethod] || PAYMENT_METHOD_IDS.check;
-                const requestData = buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount);
+                const requestedDonationAmt = Number(normalized.ticketPurchases?.donationAmount) || 0;
+                const donationOption = (addDonation && snapshot.hasDonationSection && requestedDonationAmt > 0 && snapshot.donations[0])
+                  ? { ...snapshot.donations[0], amount: requestedDonationAmt }
+                  : null;
+                const donationApplied = Boolean(donationOption);
+                const requestData = buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount, donationOption);
 
                 const valResp = await session.request('POST', validateUrl, { json: requestData });
                 if (valResp.status >= 400) {
@@ -1561,7 +1561,7 @@ async function httpApplyPostCreateActivity(payload, {
                   purchaser,
                   guestCount: requestData.guests.length ?? expectedGuests,
                   via,
-                  donationApplied: false,
+                  donationApplied,
                   warning: donationWarning,
                 };
               }, { attempts: 3 });

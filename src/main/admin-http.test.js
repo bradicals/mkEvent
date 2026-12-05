@@ -636,3 +636,69 @@ test('httpApplyPostCreateActivity runs non-donation tickets (cached Stripe key),
   assert.equal(butlerCheckouts, 1);
   assert.equal(out.postCreateActivity.applied.length, 10);
 });
+
+test('httpApplyPostCreateActivity includes donation entry and total in Direct Stripe validate, create-payment, and store payloads', async () => {
+  stripePublishableKeyCache.clear();
+  const captured = { validate: null, createPayment: null, store: null };
+
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix')) {
+      if ((opts.method || 'GET') === 'GET') {
+        return res({
+          status: 200,
+          body: `<div id="stripe-payment-form" data-organization-id="2518" data-event-id="4591"></div>
+                 <article class="ticket-container"><input class="counter" data-name="GA" data-type="individual" data-id="901" data-price="100.00" data-quantity="1" /></article>
+                 <article class="ticket-container"><input class="donation-amount" data-name="Cash Donation" data-type="donation" data-id="561797" /></article>`,
+        });
+      }
+      captured.store = JSON.parse(opts.body);
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix/validate')) {
+      captured.validate = JSON.parse(opts.body);
+      return res({ status: 200, body: JSON.stringify({ valid: true }) });
+    }
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2518/key')) {
+      return res({ status: 200, body: JSON.stringify({ publicKey: 'pk_test_123' }) });
+    }
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2518/events/4591/create-payment')) {
+      captured.createPayment = JSON.parse(opts.body);
+      return res({ status: 200, body: JSON.stringify({ paymentIntentId: 'pi_don', clientSecretId: 'pi_don_sec' }) });
+    }
+    if (url === 'https://api.stripe.com/v1/payment_methods') return res({ status: 200, body: JSON.stringify({ id: 'pm_don' }) });
+    if (url === 'https://api.stripe.com/v1/payment_intents/pi_don/confirm') return res({ status: 200, body: JSON.stringify({ status: 'requires_capture' }) });
+    return res({ status: 404 });
+  });
+
+  const out = await httpApplyPostCreateActivity({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    eventId: '4591', eventSlug: 'qaev',
+    ticketPages: {
+      enabled: true,
+      pages: [{ formName: 'tix', settings: { creditCard: true }, individualTickets: [{ name: 'GA', price: 100, ticketsPerPurchase: 1 }] }],
+    },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: {
+        enabled: true, pageIndex: 0, targetMode: 'specific', targetType: 'individual-ticket', targetIndex: 0,
+        quantity: 1, donationPurchaseCount: 1, donationAmount: 50, paymentMix: { credit_card: 1 },
+      },
+    },
+    bidders: [],
+    items: [],
+  }, { fetchImpl, allowlist: new Set(['cbotriage.bid']) });
+
+  assert.equal(out.postCreateActivity.warnings.length, 0);
+  assert.equal(out.postCreateActivity.applied.length, 1);
+  assert.equal(out.postCreateActivity.applied[0].donation, 50);
+  assert.equal(captured.validate.total, 150);
+  assert.equal(captured.validate.purchases.length, 2);
+  assert.deepEqual(captured.validate.purchases[1], {
+    name: 'Cash Donation', type: 'donation', id: '561797', current: '50', questions: [],
+  });
+  assert.equal(captured.createPayment.amount, 150);
+  assert.equal(captured.store.total, 150);
+  assert.equal(captured.store.paymentIntentId, 'pi_don');
+  assert.equal(captured.store.purchases.length, 2);
+});
