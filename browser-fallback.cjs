@@ -1117,7 +1117,14 @@ function shouldBlockNonEssentialResource(urlStr, resourceType) {
   const type = String(resourceType || '').toLowerCase();
   const url = String(urlStr || '').toLowerCase();
   // Never interfere with Stripe or Google reCAPTCHA resources.
-  if (url.includes('stripe.com') || url.includes('stripe.network') || url.includes('recaptcha') || url.includes('gstatic.com')) {
+  if (
+    url.includes('stripe.com')
+    || url.includes('stripe.network')
+    || url.includes('recaptcha')
+    || url.includes('gstatic.com')
+    || url.includes('google.com')
+    || url.includes('googleapis.com')
+  ) {
     return false;
   }
   if (type === 'image' || type === 'media' || type === 'font') {
@@ -1263,8 +1270,12 @@ async function getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName) {
 const TICKET_SECTION_TARGETS = {
   tickets: 'individual',
   individual: 'individual',
+  'ticket guests': 'ticket-guests',
+  'ticket-guests': 'ticket-guests',
   sponsorships: 'sponsor',
   sponsor: 'sponsor',
+  'sponsor guests': 'sponsor-guests',
+  'sponsor-guests': 'sponsor-guests',
   'guest details': 'guest-details',
   'guest-details': 'guest-details',
   underwriting: 'underwriting',
@@ -1307,8 +1318,11 @@ async function navigateTicketPurchaseSection(page, label) {
   return false;
 }
 
-async function setTicketQuantityByIndex(page, index, quantity) {
-  const addButton = page.getByRole('button', { name: /^Add 1 / }).nth(index);
+async function setTicketQuantityByIndex(page, index, quantity, sectionSelector = '') {
+  const scope = sectionSelector && await page.locator(sectionSelector).count()
+    ? page.locator(sectionSelector).first()
+    : page;
+  const addButton = scope.getByRole('button', { name: /^Add 1 / }).nth(index);
   // Confirm the ticket UI actually rendered the "Add" control before clicking it.
   // If it never appears, the public checkout's front-end assets likely failed to
   // load (e.g. CDN 403 on the bidapp JS bundles), so the wizard never initialized
@@ -1346,65 +1360,103 @@ async function fillRequiredFields(fields) {
   }
 }
 
-async function fillRequiredTicketQuestionsByIndex(page, index) {
-  const addButton = page.getByRole('button', { name: /^Add 1 / }).nth(index);
+async function fillRequiredTicketQuestionsByIndex(page, index, sectionSelector = '') {
+  const scope = sectionSelector && await page.locator(sectionSelector).count()
+    ? page.locator(sectionSelector).first()
+    : page;
+  const addButton = scope.getByRole('button', { name: /^Add 1 / }).nth(index);
   const ticketArticle = addButton.locator('..').locator('..');
   await fillRequiredFields(ticketArticle.locator('.custom-question-response[data-required]'));
 }
 
-async function fillVisibleGuestCard(page, person, advanceAfterFill = true) {
-  await page.getByRole('textbox', { name: 'First Name' }).first().fill(person.firstName);
-  await page.getByRole('textbox', { name: 'Last Name' }).first().fill(person.lastName);
-  await page.getByRole('textbox', { name: 'Email Address' }).first().fill(person.email);
-  await page.getByRole('textbox', { name: /(Phone|Mobile) Number/ }).first().fill(person.phone);
+async function fillVisibleGuestCard(page, person, advanceAfterFill = true, cardLocator = null) {
+  const card = cardLocator || page.locator('.guest-card:visible').first();
+  const firstNameByName = card.locator('input[name="first-name"]').first();
+  if (await firstNameByName.count()) {
+    await firstNameByName.fill(person.firstName);
+    await card.locator('input[name="last-name"]').first().fill(person.lastName);
+    await card.locator('input[name="email"]').first().fill(person.email);
+    await card.locator('input[name="phone"]').first().fill(person.phone);
+  } else {
+    await card.getByRole('textbox', { name: 'First Name' }).first().fill(person.firstName);
+    await card.getByRole('textbox', { name: 'Last Name' }).first().fill(person.lastName);
+    await card.getByRole('textbox', { name: 'Email Address' }).first().fill(person.email);
+    await card.getByRole('textbox', { name: /(Phone|Mobile) Number/ }).first().fill(person.phone);
+  }
 
-  const selectionField = page.locator('select[name="selection"]:visible').first();
+  const selectionField = card.locator('select[name="selection"]:visible').first();
   if (await selectionField.count()) {
     const optionCount = await selectionField.locator('option').count();
     if (optionCount > 1) {
       await selectionField.selectOption({ index: 1 });
     }
-    const notesField = page.locator('.selection-notes:visible').first();
+    const notesField = card.locator('.selection-notes:visible').first();
     if (await notesField.count()) {
       await notesField.fill('Seeded by mkEvent');
     }
   }
 
-  await fillRequiredFields(page.locator('.custom-question-response[data-required]:visible'));
+  await fillRequiredFields(card.locator('.custom-question-response[data-required]:visible'));
 
   if (advanceAfterFill) {
-    const nextButton = page.getByRole('button', { name: 'Next slide' });
-    if (await nextButton.count()) {
-      await nextButton.click();
+    const nextButton = page.getByRole('button', { name: 'Next slide' }).first();
+    if (await nextButton.count() && await nextButton.isVisible().catch(() => false)) {
+      await nextButton.click().catch(() => undefined);
     }
   }
 }
 
 async function fillPurchaserDetails(page, person) {
-  await page.getByRole('textbox', { name: 'First Name *' }).fill(person.firstName);
-  await page.getByRole('textbox', { name: 'Last Name *' }).fill(person.lastName);
-  await page.getByRole('textbox', { name: 'Email Address *' }).fill(person.email);
-  await page.getByRole('textbox', { name: /^(Phone|Mobile) Number \*$/ }).fill(person.phone);
+  const scope = await page.locator('section.payment').count()
+    ? page.locator('section.payment').first()
+    : page;
+  const fillField = async (selector, roleName, value, required = false) => {
+    const bySelector = scope.locator(selector).first();
+    if (await bySelector.count()) {
+      await bySelector.fill(value);
+      return;
+    }
+    const byRole = scope.getByRole('textbox', { name: roleName }).first();
+    if (required || await byRole.count()) {
+      await byRole.fill(value);
+    }
+  };
 
-  const addressField = page.getByRole('textbox', { name: 'Street Address *' });
-  if (await addressField.count()) await addressField.fill(person.address);
-  const cityField = page.getByRole('textbox', { name: 'City *' });
-  if (await cityField.count()) await cityField.fill(person.city);
-  const stateField = page.getByRole('combobox', { name: 'State *' });
-  if (await stateField.count()) await stateField.selectOption({ label: person.state }).catch(() => stateField.selectOption(person.state));
-  const postalField = page.getByRole('textbox', { name: 'Postal Code *' });
-  if (await postalField.count()) await postalField.fill(person.postalCode);
+  await fillField('input[name="purchaser-first-name"]', 'First Name *', person.firstName, true);
+  await fillField('input[name="purchaser-last-name"]', 'Last Name *', person.lastName, true);
+  await fillField('input[name="purchaser-email"]', 'Email Address *', person.email, true);
+  await fillField('input[name="purchaser-phone"]', /^(Phone|Mobile) Number \*$/, person.phone, true);
+
+  await fillField('input[name="purchaser-address"]', 'Street Address *', person.address, false);
+  await fillField('input[name="purchaser-city"]', 'City *', person.city, false);
+
+  const stateSelect = scope.locator('select[name="purchaser-state"]:visible').first();
+  if (await stateSelect.count()) {
+    await stateSelect.selectOption({ label: person.state }).catch(() => stateSelect.selectOption(person.state));
+  } else {
+    const stateField = scope.getByRole('combobox', { name: 'State *' }).first();
+    if (await stateField.count()) {
+      await stateField.selectOption({ label: person.state }).catch(() => stateField.selectOption(person.state));
+    }
+  }
+
+  await fillField('input[name="purchaser-postal-code"]', 'Postal Code *', person.postalCode, false);
 }
 
 async function selectCreditCard(page) {
-  const cardLabel = page.locator('label:has-text("Credit Card"), [class*="radio"]:has-text("Credit Card")').first();
+  const cardLabel = page.locator('label[for="payment-credit-card"], label:has-text("Credit Card"), [class*="radio"]:has-text("Credit Card")').first();
   if (!await cardLabel.count()) {
     throw new Error('Credit card payment option is not available on the public ticket page.');
   }
   await cardLabel.click();
-  const radio = page.getByRole('radio', { name: 'Credit Card' });
+  const radio = page.locator('#payment-credit-card').first();
   if (await radio.count()) {
     await radio.check({ timeout: 2000 }).catch(() => undefined);
+  } else {
+    const roleRadio = page.getByRole('radio', { name: 'Credit Card' });
+    if (await roleRadio.count()) {
+      await roleRadio.check({ timeout: 2000 }).catch(() => undefined);
+    }
   }
   const stripeFrame = page.frameLocator('iframe[name*="__privateStripeFrame"]').first();
   await stripeFrame.getByPlaceholder('1234 1234 1234 1234').waitFor({ state: 'visible', timeout: 15000 });
@@ -1451,7 +1503,7 @@ async function completeTicketCheckout(page, { interactiveRecaptcha = false } = {
     await page.locator('.confirm-checkout').click();
   }
   if (interactiveRecaptcha) {
-    process.stderr.write('[fallback] Waiting for checkout confirmation (complete any reCAPTCHA prompt in the browser window if shown)…\n');
+    process.stderr.write('[fallback] Waiting for checkout confirmation (if reCAPTCHA appears, check the box and click Submit to finish)…\n');
   }
   await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
   await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
@@ -2644,22 +2696,26 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
   const checkoutPage = checkoutSession.page;
   try {
     await gotoResolvedPublicTicketPage(checkoutPage, resolvedPublicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName));
-    await navigateTicketPurchaseSection(checkoutPage, 'Tickets');
+    const isSponsor = resolvedTarget.targetType === 'sponsor-ticket';
+    const ticketSectionSelector = isSponsor ? 'section.sponsor' : 'section.individual';
+    await navigateTicketPurchaseSection(checkoutPage, isSponsor ? 'Sponsorships' : 'Tickets');
 
-    if (resolvedTarget.targetType === 'sponsor-ticket') {
-      await navigateTicketPurchaseSection(checkoutPage, 'Sponsorships');
-    }
-
-    await setTicketQuantityByIndex(checkoutPage, resolvedTarget.targetIndex, purchase.quantity);
-    await fillRequiredTicketQuestionsByIndex(checkoutPage, resolvedTarget.targetIndex);
+    await setTicketQuantityByIndex(checkoutPage, resolvedTarget.targetIndex, purchase.quantity, ticketSectionSelector);
+    await fillRequiredTicketQuestionsByIndex(checkoutPage, resolvedTarget.targetIndex, ticketSectionSelector);
 
     const expectedGuests = Math.max(0, resolvedTarget.guestsPerUnit * purchase.quantity);
     if (expectedGuests > 0) {
-      await navigateTicketPurchaseSection(checkoutPage, 'Guest Details');
-      const guestCards = await checkoutPage.locator('.guest-card').count();
+      const guestSectionKey = isSponsor ? 'sponsor-guests' : 'ticket-guests';
+      const navigatedGuestSection = await navigateTicketPurchaseSection(checkoutPage, guestSectionKey)
+        || await navigateTicketPurchaseSection(checkoutPage, 'Guest Details');
+      const scopedGuestCards = checkoutPage.locator(`section.${guestSectionKey} .guest-card`);
+      const guestCardsLocator = (navigatedGuestSection && await scopedGuestCards.count())
+        ? scopedGuestCards
+        : checkoutPage.locator('.guest-card');
+      const guestCards = await guestCardsLocator.count();
       for (let index = 0; index < guestCards; index += 1) {
         const guest = guestSeeds[index] || buildCheckoutPerson(((purchaseOrdinal * 37) + (Number(resolvedTarget.targetIndex) * 11)) + index);
-        await fillVisibleGuestCard(checkoutPage, guest, index < guestCards - 1);
+        await fillVisibleGuestCard(checkoutPage, guest, index < guestCards - 1, guestCardsLocator.nth(index));
       }
     }
 
@@ -2775,7 +2831,7 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
       const donatingCount = donationFlags.filter(Boolean).length;
       const hasBrowserCards = supportedExecutionPlan.some((method) => shouldUseBrowserCheckout(method));
       const checkoutPool = hasBrowserCards
-        ? await createReusableCheckoutWorkerPool(page, concurrency, { blockNonEssential: true })
+        ? await createReusableCheckoutWorkerPool(page, concurrency, { blockNonEssential: !options.requiresInteractiveRecaptcha })
         : null;
       process.stderr.write(`[fallback] Ticket purchase execution plan: ${supportedExecutionPlan.length} supported purchase(s), concurrency=${concurrency}, donating=${donatingCount}, skipDirectStripe=${Boolean(options.skipDirectStripe)}\n`);
       const ticketStartedAt = Date.now();

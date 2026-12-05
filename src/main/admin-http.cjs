@@ -356,7 +356,7 @@ function getAttr(tag, attrName) {
 }
 
 function hasBoolAttr(tag, attrName) {
-  return new RegExp(`\\b${attrName}(?:\\s*=|\\s|>|\\/)`, 'i').test(String(tag || ''));
+  return new RegExp(`\\b${attrName}(?:\\s*=|\\s|>|\\/|$)`, 'i').test(String(tag || ''));
 }
 
 function scrapeFormValues(html, formMatcher) {
@@ -490,6 +490,13 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
 
   const scraped = scrapeFormValues(pageResp.body, 'auction-settings-form');
   const form = { ...scraped.values };
+  // Never wipe an existing payment processor if <select name="pay_method_id"> omitted or left it blank.
+  if (!form.pay_method_id || form.pay_method_id === '0') {
+    const orgPayMethodMatch = String(pageResp.body || '').match(/id=["']org-pay_method_id["'][^>]*value=["'](\d+)["']/i);
+    if (orgPayMethodMatch && Number(orgPayMethodMatch[1]) > 0) {
+      form.pay_method_id = orgPayMethodMatch[1];
+    }
+  }
   const boolVal = (v) => (v ? '1' : '0');
 
   const configOverrides = [

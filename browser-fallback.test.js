@@ -788,3 +788,34 @@ test('createReusableCheckoutWorkerPool reuses browser contexts and clears cookie
   assert.equal(cookiesCleared, 2);
   assert.equal(closed, 1);
 });
+
+test('navigateTicketPurchaseSection supports split ticket-guests and sponsor-guests targets', async () => {
+  const clicked = [];
+  const makePage = (targets) => ({
+    locator(sel) {
+      return {
+        first() {
+          const matched = targets.some((t) => sel === `input[name="ticket-nav"][data-target="${t}"]`);
+          return {
+            count: async () => (matched ? 1 : 0),
+            click: async () => { clicked.push(sel); },
+          };
+        },
+      };
+    },
+    getByRole() {
+      return {
+        count: async () => 0,
+        first() { return { count: async () => 0, click: async () => {} }; },
+      };
+    },
+  });
+
+  const page = makePage(['ticket-guests', 'sponsor-guests']);
+  assert.equal(await fallback.navigateTicketPurchaseSection(page, 'ticket-guests'), true);
+  assert.equal(await fallback.navigateTicketPurchaseSection(page, 'sponsor-guests'), true);
+  assert.deepEqual(clicked, [
+    'input[name="ticket-nav"][data-target="ticket-guests"]',
+    'input[name="ticket-nav"][data-target="sponsor-guests"]',
+  ]);
+});

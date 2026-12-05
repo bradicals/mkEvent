@@ -1,7 +1,7 @@
 // src/main/admin-http.test.js
 const test = require('node:test');
 const assert = require('node:assert');
-const { createJar, scrapeLoginForm, scrapeOrgForm, adminLogin, assertAllowed, requestLoginAsBidderToken } = require('./admin-http.cjs');
+const { createJar, scrapeLoginForm, scrapeOrgForm, adminLogin, assertAllowed, requestLoginAsBidderToken, httpApplyAuctionSettings } = require('./admin-http.cjs');
 
 // Minimal fake Response
 function res({ status = 200, location, setCookie = [], body = '' } = {}) {
@@ -970,4 +970,74 @@ test('httpApplyPostCreateActivity runs tickets, bids, and donations concurrently
   assert.equal(out.postCreateActivity.warnings.length, 0);
   assert.ok(maxInFlight >= 2, `expected concurrent cross-section requests, got maxInFlight=${maxInFlight}`);
   assert.equal(checkedButlerBidders.length, 1);
+});
+
+test('scrapeFormValues detects bare selected and disabled attributes right before closing >', () => {
+  const html = `
+    <form id="auction-settings-form">
+      <select name="pay_method_id" id="onchange-pay_method_id">
+        <option value="">Choose a method</option>
+        <option
+          value="40"
+          data-name="BidKit Payments"
+          selected>
+          BidKit Payments
+        </option>
+      </select>
+      <select name="locked_field" disabled>
+        <option value="1" selected>Yes</option>
+      </select>
+    </form>
+  `;
+  const scraped = scrapeFormValues(html, 'auction-settings-form');
+  assert.equal(scraped.values.pay_method_id, '40');
+  assert.equal(scraped.disabled.has('locked_field'), true);
+  assert.equal('locked_field' in scraped.values, false);
+});
+
+test('httpApplyAuctionSettings preserves org-pay_method_id when select omits processor option', async () => {
+  let savedForm = null;
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/admin/login.php') && (opts.method || 'GET') === 'GET') {
+      return res({ status: 200, body: '<form action="/admin/login.php"><input name="username"><input type="password" name="password"></form>' });
+    }
+    if (url.endsWith('/admin/login.php') && opts.method === 'POST') {
+      return res({ status: 302, location: 'https://cbodev2.com/admin/welcome.php', setCookie: ['PHPSESSID=s1; Path=/'] });
+    }
+    if (url.endsWith('/admin/welcome.php')) return res({ status: 200, body: 'ok' });
+    if (url.endsWith('/admin/event.php')) return res({ status: 200, body: 'ok' });
+    if (url.includes('/admin/auction_settings.php')) {
+      return res({
+        status: 200,
+        body: `
+          <form id="auction-settings-form">
+            <select name="pay_method_id" id="onchange-pay_method_id">
+              <option value="">Choose a method</option>
+            </select>
+            <input type="hidden" id="org-pay_method_id" value="40">
+            <select name="max_bidding"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          </form>
+        `,
+      });
+    }
+    if (url.endsWith('/ajax/v3/post_user_config.php')) {
+      savedForm = Object.fromEntries(new URLSearchParams(opts.body));
+      return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    }
+    return res({ status: 404 });
+  };
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbodev2.com', organizationId: '2716',
+    adminEmail: 'a', adminPassword: 'p', allowlist: new Set(['cbodev2.com']),
+  });
+  await httpApplyAuctionSettings(
+    { session, activeEventId: '5709' },
+    '5709',
+    'qaev',
+    { enabled: true, useExistingMerchantAccount: false, maxBidding: true },
+  );
+
+  assert.equal(savedForm?.pay_method_id, '40');
+  assert.equal(savedForm?.max_bidding, '1');
 });
