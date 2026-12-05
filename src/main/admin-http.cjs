@@ -1405,22 +1405,20 @@ function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug,
     const tokenData = await requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId);
 
     const bidderRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
-    await bidderRequester.request('POST', `${base}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
+    const loginResp = await bidderRequester.request('POST', `${base}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
       form: { bidder_id: String(bidderId), token: String(tokenData.token) },
     });
 
-    let csrfToken = '';
-    const xsrf = bidderRequester.jar.get('XSRF-TOKEN');
-    if (xsrf) {
-      csrfToken = decodeURIComponent(xsrf);
-    } else {
+    let csrfToken = scrapeCsrfMeta(loginResp.body);
+    let xsrfToken = bidderRequester.jar.get('XSRF-TOKEN') ? decodeURIComponent(bidderRequester.jar.get('XSRF-TOKEN')) : '';
+    if (!csrfToken && !xsrfToken) {
       const auctionHtml = await bidderRequester.request('GET', `${base}/app/public/bidapp/${eventSlug}/auction`);
       csrfToken = scrapeCsrfMeta(auctionHtml.body);
       const afterXsrf = bidderRequester.jar.get('XSRF-TOKEN');
-      if (!csrfToken && afterXsrf) csrfToken = decodeURIComponent(afterXsrf);
+      if (!csrfToken && afterXsrf) xsrfToken = decodeURIComponent(afterXsrf);
     }
 
-    return { requester: bidderRequester, csrfToken };
+    return { requester: bidderRequester, csrfToken, xsrfToken };
   };
 
   return {
@@ -1441,11 +1439,12 @@ function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug,
   };
 }
 
-function bidappJsonHeaders(csrfToken) {
-  const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+function bidappJsonHeaders(csrfToken, xsrfToken = '') {
+  const headers = { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' };
   if (csrfToken) {
     headers['X-CSRF-TOKEN'] = csrfToken;
-    headers['X-XSRF-TOKEN'] = csrfToken;
+  } else if (xsrfToken) {
+    headers['X-XSRF-TOKEN'] = xsrfToken;
   }
   return headers;
 }
@@ -1539,14 +1538,19 @@ async function httpApplyPostCreateActivity(payload, {
             throw new Error(`Public ticket page returned HTTP ${publicResp.status} for ${formName}.`);
           }
           const snapshot = scrapePublicTicketFormSnapshot(publicResp.body, publicResp.url || publicUrl);
-          if (!snapshot.organizationId || !snapshot.eventId) {
-            throw new Error(`Could not resolve Stripe ticket form metadata from HTML for ${formName}.`);
+          const hasAnyTarget = Object.values(snapshot.targets || {}).some((arr) => Array.isArray(arr) && arr.length > 0);
+          if (!hasAnyTarget) {
+            throw new Error(`Could not resolve ticket options from HTML for ${formName}.`);
           }
-
+          const resolvedOrgId = snapshot.organizationId || String(payload.organizationId || '');
+          const resolvedEventId = snapshot.eventId || String(payload.eventId || '');
           const donationFlags = assignDonationFlags(supportedPlan, normalized.ticketPurchases?.donationPurchaseCount);
           const hasCreditCard = supportedPlan.includes('credit_card');
+          if (hasCreditCard && (!resolvedOrgId || !resolvedEventId)) {
+            throw new Error(`Could not resolve Stripe ticket form metadata from HTML for ${formName}.`);
+          }
           const publishableKey = hasCreditCard
-            ? await getCachedStripePublishableKey(session, base, snapshot.organizationId)
+            ? await getCachedStripePublishableKey(session, base, resolvedOrgId)
             : null;
 
           const validateUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}/validate`;
@@ -1589,7 +1593,7 @@ async function httpApplyPostCreateActivity(payload, {
                   via = 'http-direct-stripe';
                   const intentResp = await session.request(
                     'POST',
-                    `${base}/app/public/api/stripe/v3/organizations/${snapshot.organizationId}/events/${snapshot.eventId}/create-payment`,
+                    `${base}/app/public/api/stripe/v3/organizations/${resolvedOrgId}/events/${resolvedEventId}/create-payment`,
                     {
                       json: {
                         amount: requestData.total,
@@ -1763,12 +1767,12 @@ async function httpApplyPostCreateActivity(payload, {
           const localWarnings = [];
           for (const step of bucket) {
             try {
-              const { requester, csrfToken } = await bidderPool.get(step.bidder.id);
+              const { requester, csrfToken, xsrfToken } = await bidderPool.get(step.bidder.id);
               const bidResp = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/auction/bids/${step.item.id}`, {
                 json: step.maxAmount
                   ? { type: 'max_bid', amount: step.amount, max_amount: step.maxAmount }
                   : { type: 'fast_bid', amount: step.amount },
-                headers: bidappJsonHeaders(csrfToken),
+                headers: bidappJsonHeaders(csrfToken, xsrfToken),
               });
               if (bidResp.status >= 400) {
                 throw new Error(String(bidResp.body || `HTTP ${bidResp.status}`).slice(0, 300));
@@ -1821,7 +1825,7 @@ async function httpApplyPostCreateActivity(payload, {
 
         const donResults = await mapWithConcurrency(donationTasks, activityConcurrency, async (task) => {
           try {
-            const { requester, csrfToken } = await bidderPool.get(task.bidder.id);
+            const { requester, csrfToken, xsrfToken } = await bidderPool.get(task.bidder.id);
             const r = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/donate/${task.item.id}`, {
               json: {
                 one_time_amount: task.amount,
@@ -1831,7 +1835,7 @@ async function httpApplyPostCreateActivity(payload, {
                 hide_notes: true,
                 notes: '',
               },
-              headers: bidappJsonHeaders(csrfToken),
+              headers: bidappJsonHeaders(csrfToken, xsrfToken),
             });
             if (r.status >= 400) {
               throw new Error(String(r.body || `HTTP ${r.status}`).slice(0, 300));

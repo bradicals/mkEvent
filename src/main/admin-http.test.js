@@ -580,7 +580,8 @@ test('httpApplyPostCreateActivity runs non-donation tickets (cached Stripe key),
       return res({ status: 200, setCookie: ['XSRF-TOKEN=bidder-csrf; Path=/'], body: 'ok' });
     }
     if (url.includes('/app/public/bidapp/qaev/auction/bids/')) {
-      assert.equal(opts.headers['X-CSRF-TOKEN'], 'bidder-csrf');
+      assert.equal(opts.headers['X-XSRF-TOKEN'], 'bidder-csrf');
+      assert.equal(opts.headers['X-CSRF-TOKEN'], undefined, 'encrypted XSRF cookie must never be sent as raw X-CSRF-TOKEN');
       bidPosts += 1;
       return res({ status: 200, body: JSON.stringify({ success: true }) });
     }
@@ -787,4 +788,42 @@ test('requestLoginAsBidderToken refreshes stale Laravel CSRF token once on HTTP 
   assert.equal(out.token, 'tok_301');
   assert.equal(postAttempts, 2);
   assert.equal(session.laravelCsrf, 'FRESH_CSRF');
+});
+
+test('httpApplyPostCreateActivity runs non-card ticket purchases even when #stripe-payment-form is absent', async () => {
+  let storePosts = 0;
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix')) {
+      if ((opts.method || 'GET') === 'GET') {
+        return res({
+          status: 200,
+          body: '<article class="ticket-container"><input class="counter" data-name="GA" data-type="individual" data-id="901" data-price="100.00" data-quantity="1" /></article>',
+        });
+      }
+      storePosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix/validate')) return res({ status: 200, body: JSON.stringify({ valid: true }) });
+    return res({ status: 404 });
+  });
+
+  const out = await httpApplyPostCreateActivity({
+    baseUrl: 'https://cbodev2.com', organizationId: '2716', adminEmail: 'a', adminPassword: 'p',
+    eventId: '5704', eventSlug: 'qaev',
+    ticketPages: {
+      enabled: true,
+      pages: [{ formName: 'tix', settings: { check: true, cash: true }, individualTickets: [{ name: 'GA', price: 100, ticketsPerPurchase: 1 }] }],
+    },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, pageIndex: 0, targetMode: 'specific', targetType: 'individual-ticket', targetIndex: 0, quantity: 1, paymentMix: { check: 1, cash: 1 } },
+    },
+    bidders: [],
+    items: [],
+  }, { fetchImpl, allowlist: new Set(['cbodev2.com']) });
+
+  assert.equal(out.postCreateActivity.warnings.length, 0);
+  assert.equal(storePosts, 2);
+  assert.equal(out.postCreateActivity.applied.length, 2);
 });
