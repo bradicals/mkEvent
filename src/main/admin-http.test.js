@@ -170,3 +170,156 @@ test('httpApplyPostItemConfig aborts when no CSRF token is found (so browser fal
     /CSRF token/i,
   );
 });
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createSessionPool } = require('./admin-http.cjs');
+
+test('createSessionPool reuses session across create and post-item calls and skips redundant event switch', async () => {
+  let loginHits = 0;
+  let switchHits = 0;
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/admin/login.php')) {
+      loginHits += 1;
+      return res({ setCookie: ['PHPSESSID=pooled; Path=/'], body: '<form action="index.php"><input type="hidden" name="csrf" value="T"><input name="username"><input type="password" name="password"></form>' });
+    }
+    if (url.endsWith('/admin/index.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/admin/welcome.php')) return res({ status: 200, body: 'welcome' });
+    if (url.endsWith('/ajax/admin/organization/events.php')) return res({ status: 200, body: JSON.stringify({ success: true, id: '4591' }) });
+    if (url.endsWith('/admin/event.php')) { switchHits += 1; return res({ status: 302, location: '/admin/welcome.php' }); }
+    if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="CT">' });
+    if (url.endsWith('/ajax/admin/manage-items.php')) return res({ status: 200, body: JSON.stringify({ success: true }) });
+    return res({ status: 404 });
+  };
+  const sessionPool = createSessionPool();
+  const allowlist = new Set(['cbotriage.bid']);
+
+  await httpCreateEvent({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    event: { slug: 'qa-pool', name: 'QA Pool', startDate: '2030-01-01', endDate: '2030-01-02' },
+  }, { fetchImpl, allowlist, sessionPool });
+
+  const tierPayload = {
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    eventId: '4591', quantityItems: [{ id: '12', item_name: 'Q', quantity_tiers: [{ quantity: 1, price: 25 }] }],
+    donationItems: [], ticketPages: { pages: [] },
+  };
+  await httpApplyPostItemConfig(tierPayload, { fetchImpl, allowlist, sessionPool });
+  await httpApplyPostItemConfig(tierPayload, { fetchImpl, allowlist, sessionPool });
+
+  assert.equal(loginHits, 1);
+  assert.equal(switchHits, 1);
+});
+
+test('createSessionPool re-authenticates once when cached session bounces to login', async () => {
+  let authPosts = 0;
+  let bounced = false;
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/admin/login.php')) {
+      return res({ setCookie: [`PHPSESSID=s${authPosts + 1}; Path=/`], body: '<form action="index.php"><input type="hidden" name="csrf" value="T"><input name="username"><input type="password" name="password"></form>' });
+    }
+    if (url.endsWith('/admin/index.php') && opts.method === 'POST') {
+      authPosts += 1;
+      return res({ status: 302, location: '/admin/welcome.php' });
+    }
+    if (url.endsWith('/admin/welcome.php')) return res({ status: 200, body: 'welcome' });
+    if (url.endsWith('/ajax/admin/organization/events.php')) return res({ status: 200, body: JSON.stringify({ success: true, id: '4591' }) });
+    if (url.endsWith('/admin/event.php')) {
+      if (!bounced) { bounced = true; return res({ status: 302, location: '/admin/login.php' }); }
+      return res({ status: 302, location: '/admin/welcome.php' });
+    }
+    if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="CT">' });
+    return res({ status: 404 });
+  };
+  const sessionPool = createSessionPool();
+  const allowlist = new Set(['cbotriage.bid']);
+
+  await httpCreateEvent({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    event: { slug: 'qa-exp', name: 'QA Exp', startDate: '2030-01-01', endDate: '2030-01-02' },
+  }, { fetchImpl, allowlist, sessionPool });
+
+  const out = await httpApplyPostItemConfig({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    eventId: '4591', quantityItems: [], donationItems: [], ticketPages: { pages: [] },
+  }, { fetchImpl, allowlist, sessionPool });
+
+  assert.equal(out.ok, true);
+  assert.equal(authPosts, 2);
+});
+
+test('createSessionPool resumes valid cookies from Playwright storageState without posting credentials', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkevent-pool-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'admin-session-cboca.io.json'), JSON.stringify({
+      cookies: [
+        { name: 'PHPSESSID', value: 'from-2fa', domain: 'cboca.io', expires: -1 },
+        { name: 'expired_one', value: 'old', domain: 'cboca.io', expires: 1000 },
+        { name: 'other_host', value: 'nope', domain: 'evil.example', expires: -1 },
+      ],
+    }));
+
+    let loginPosted = false;
+    let seenCookie = '';
+    const fetchImpl = async (url, opts = {}) => {
+      if (url.endsWith('/admin/index.php')) loginPosted = true;
+      if (url.endsWith('/admin/welcome.php')) {
+        seenCookie = opts.headers?.Cookie || '';
+        return res({ status: 200, body: '<html>welcome</html>' });
+      }
+      if (url.endsWith('/ajax/admin/organization/events.php')) {
+        return res({ status: 200, body: JSON.stringify({ success: true, id: '9001' }) });
+      }
+      return res({ status: 404 });
+    };
+
+    const sessionPool = createSessionPool({ sessionDir: tmpDir });
+    const out = await httpCreateEvent({
+      baseUrl: 'https://cboca.io', organizationId: '99', adminEmail: 'a', adminPassword: 'p',
+      event: { slug: 'ca-ok', name: 'CA OK', startDate: '2030-01-01', endDate: '2030-01-02' },
+    }, { fetchImpl, allowlist: new Set(['cboca.io']), sessionPool });
+
+    assert.equal(out.eventId, '9001');
+    assert.equal(loginPosted, false);
+    assert.match(seenCookie, /PHPSESSID=from-2fa/);
+    assert.doesNotMatch(seenCookie, /expired_one|other_host/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('httpApplyPostItemConfig posts quantity tiers concurrently up to tierConcurrency and preserves order', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="CT">' });
+    if (url.endsWith('/ajax/admin/manage-items.php')) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const quantityItems = Array.from({ length: 4 }, (_, i) => ({
+    id: String(100 + i),
+    item_name: `Item ${i}`,
+    quantity_tiers: [{ quantity: 1, price: 10 }, { quantity: 5, price: 40 }],
+  }));
+
+  const out = await httpApplyPostItemConfig({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    eventId: '4591', quantityItems, donationItems: [], ticketPages: { pages: [] },
+  }, { fetchImpl, allowlist: new Set(['cbotriage.bid']), tierConcurrency: 3 });
+
+  assert.equal(out.postItemConfig.applied.length, 8);
+  assert.equal(maxInFlight, 3);
+  assert.deepEqual(
+    out.postItemConfig.applied.map((a) => `${a.itemId}:${a.quantity}`),
+    ['100:1', '100:5', '101:1', '101:5', '102:1', '102:5', '103:1', '103:5'],
+  );
+});

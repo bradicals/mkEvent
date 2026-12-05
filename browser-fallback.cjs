@@ -877,8 +877,15 @@ function collectTicketPageWarnings(pageConfig, formName) {
 }
 
 const CHECKOUT_PERSON_POOL_SIZE = 2000;
-const CHECKOUT_PERSON_POOL = buildCheckoutPersonPool(CHECKOUT_PERSON_POOL_SIZE);
+let checkoutPersonPool = null;
 const PUBLIC_TICKET_FORM_CACHE = new Map();
+
+function getCheckoutPersonPool() {
+  if (!checkoutPersonPool) {
+    checkoutPersonPool = buildCheckoutPersonPool(CHECKOUT_PERSON_POOL_SIZE);
+  }
+  return checkoutPersonPool;
+}
 
 function createCheckoutFaker(seed) {
   const faker = fakerEN_US;
@@ -917,9 +924,10 @@ function buildCheckoutPersonPool(size) {
 }
 
 function buildCheckoutPerson(index) {
+  const pool = getCheckoutPersonPool();
   const normalizedIndex = Math.max(0, Number(index) || 0);
-  const fromPool = CHECKOUT_PERSON_POOL[normalizedIndex % CHECKOUT_PERSON_POOL.length];
-  const cycleIndex = Math.floor(normalizedIndex / CHECKOUT_PERSON_POOL.length);
+  const fromPool = pool[normalizedIndex % pool.length];
+  const cycleIndex = Math.floor(normalizedIndex / pool.length);
   if (cycleIndex === 0) {
     return { ...fromPool };
   }

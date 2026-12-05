@@ -1005,3 +1005,44 @@ test('createEvent rethrows bulk item collision when existing numbers are not the
   );
   assert.equal(bulkPostCount, 1, 'should not retry when renumbering cannot help');
 });
+
+test('createEvent runs bulk bidders and bulk items concurrently', async () => {
+  let biddersStarted = false;
+  let itemsStarted = false;
+  let overlapObserved = false;
+  let releaseBidders;
+  let releaseItems;
+  const biddersGate = new Promise((r) => { releaseBidders = r; });
+  const itemsGate = new Promise((r) => { releaseItems = r; });
+
+  model.apiProxyCall = (_a, targetUrl, method) => {
+    const key = `${method} ${targetUrl}`;
+    if (key === 'POST https://cbodev2.com/api/v4/organizations/2716/events') {
+      return Promise.resolve({ status: 201, headers: {}, body: JSON.stringify({ id: 'evt-par' }) });
+    }
+    if (key === 'POST https://cbodev2.com/api/v4/events/evt-par/bidders/bulk') {
+      biddersStarted = true;
+      if (itemsStarted) { overlapObserved = true; releaseItems(); releaseBidders(); }
+      return biddersGate.then(() => ({ status: 201, headers: {}, body: JSON.stringify({ data: [{ id: 1, bidder_number: 1 }] }) }));
+    }
+    if (key === 'POST https://cbodev2.com/api/v4/events/evt-par/items/bulk') {
+      itemsStarted = true;
+      if (biddersStarted) { overlapObserved = true; releaseBidders(); releaseItems(); }
+      return itemsGate.then(() => ({ status: 201, headers: {}, body: JSON.stringify({ data: [{ id: 10, item_number: 1, item_type_id: 10 }] }) }));
+    }
+    return Promise.resolve({ status: 500, headers: {}, body: JSON.stringify({ message: 'unmocked' }) });
+  };
+
+  const config = {
+    api: { env: 'dev2', organizationId: '2716', orgToken: 'tok', proxyUrl: 'http://localhost:9999/proxy' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'Parallel', slug: 'qaparallel', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 1, startNum: 1 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 1, liveCount: 0, donationCount: 0, quantityCount: 0, startNum: 1 }, exact: { records: [] } },
+  };
+  const recipe = model.buildRecipe(config);
+  const result = await engine.createEvent(config, recipe, noopProgress());
+
+  assert.equal(overlapObserved, true, 'bidders and items bulk POSTs should be in flight together');
+  assert.equal(result.verification.bidders.created, 1);
+  assert.equal(result.verification.items.created, 1);
+});

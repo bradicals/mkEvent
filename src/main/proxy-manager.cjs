@@ -75,6 +75,24 @@ function browserFallbackScriptPath() {
   return path.join(__dirname, '..', '..', 'browser-fallback.cjs');
 }
 
+const HEADED_2FA_HOSTS = new Set(['cboca.io']);
+
+function shouldLaunchHeaded(baseUrl, env = process.env) {
+  const explicit = env && env.MKEVENT_HEADED;
+  if (explicit !== undefined && explicit !== '') {
+    return explicit !== '0' && String(explicit).toLowerCase() !== 'false';
+  }
+  try {
+    return HEADED_2FA_HOSTS.has(new URL(String(baseUrl || '')).hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+function getLogDir() {
+  try { return path.join(app.getPath('userData'), 'logs'); } catch (_) { return null; }
+}
+
 // Run browser-fallback.cjs as a Node script using the Electron binary (ELECTRON_RUN_AS_NODE).
 // `log` is the proxy file logger so browser_fallback_exit detail lands in the
 // debug report (parity with proxy-server.py).
@@ -87,11 +105,13 @@ function makeRunBrowserFallback(log) {
         return;
       }
 
-      // Canada build: cboca.io admin has 2FA on, so the fallback browser is always headed.
-      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', MKEVENT_HEADED: '1' };
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      if (shouldLaunchHeaded(payload.baseUrl)) env.MKEVENT_HEADED = '1';
+      else delete env.MKEVENT_HEADED;
       // Give the fallback a real, writable place for failure screenshots
       // instead of its hardcoded default.
-      try { env.MKEVENT_LOG_DIR = path.join(app.getPath('userData'), 'logs'); } catch (_) {}
+      const logDir = getLogDir();
+      if (logDir) env.MKEVENT_LOG_DIR = logDir;
       if (app.isPackaged) {
         env.PLAYWRIGHT_BROWSERS_PATH = path.join(process.resourcesPath, 'ms-playwright');
       }
@@ -144,8 +164,9 @@ function makeRunBrowserFallback(log) {
 
 function makeRunHttpAdmin() {
   return async function runHttpAdmin(action, payload, allowlist) {
-    if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist });
-    if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist });
+    const sessionDir = getLogDir();
+    if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist, sessionDir });
+    if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist, sessionDir });
     throw new Error(`Unknown HTTP admin action: ${action}`);
   };
 }
@@ -203,4 +224,4 @@ function getProxyState() {
   return proxyState;
 }
 
-module.exports = { getProxyState, startProxy, stopProxy };
+module.exports = { getProxyState, startProxy, stopProxy, shouldLaunchHeaded };

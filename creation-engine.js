@@ -671,61 +671,76 @@
     const { created: eventResponse, id: eventId } = eventCreation;
     progress.progress(25);
 
-    // 2. Create bidders — reuse the records the create endpoints return rather
-    //    than re-fetching the full list (the GET /bidders list call is slow and
-    //    routes through the single-threaded proxy; the bulk POST already returns
-    //    the created records with id/bidder_number).
+    // 2 & 3. Create bidders and items concurrently — they hit independent V4
+    //        collections and write separate result arrays. Reuse create
+    //        responses rather than re-fetching full lists.
     const bulkBidderRecords = recipe.bidders.bulk?.records || [];
     const exactBidderRecords = recipe.bidders.exact?.records || [];
-    let createdBidders = [];
-    if (bulkBidderRecords.length > 0) {
-      const bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords);
-      createdBidders = createdBidders.concat(extractResourceItems(bulkResp));
-    }
-    for (let index = 0; index < exactBidderRecords.length; index += 1) {
-      const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
-      const record = extractCreatedRecord(oneResp);
-      if (record) createdBidders.push(record);
-    }
-    if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
-      progress.info('bidders', 'No bidders to create');
-    }
-    progress.progress(55);
-
-    // 3. Create items — same reuse strategy. exactItemResults keeps per-index
-    //    responses (used to resolve quantity/donation item ids for attachment).
     const bulkItemRecords = recipe.items.bulk?.records || [];
     const exactItemRecords = recipe.items.exact?.records || [];
-    let createdItems = [];
-    if (bulkItemRecords.length > 0) {
-      let bulkResp;
-      try {
-        bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
-      } catch (err) {
-        if (!isItemNumberCollision(err)) throw err;
-        // Pre-seeded items (browser-fallback-created events) occupy our
-        // numbers — renumber past the highest existing one and retry once.
-        const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
-        const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
-        const minPosted = bulkItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
-        const offset = maxExisting + 1 - minPosted;
-        if (offset <= 0) throw err; // collision isn't from pre-existing numbers — don't loop
-        progress.warn('items', `Item numbers collide with ${existing.length} pre-existing item(s) — renumbering bulk items to start at ${minPosted + offset} and retrying…`);
-        shiftBulkItemNumbers(recipe, offset);
-        bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+
+    let completedSeedGroups = 0;
+    const markSeedGroupDone = () => {
+      completedSeedGroups += 1;
+      progress.progress(completedSeedGroups === 1 ? 55 : 80);
+    };
+
+    const seedBidders = async () => {
+      let seeded = [];
+      if (bulkBidderRecords.length > 0) {
+        const bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords);
+        seeded = seeded.concat(extractResourceItems(bulkResp));
       }
-      createdItems = createdItems.concat(extractResourceItems(bulkResp));
-    }
-    const exactItemResults = [];
-    for (let index = 0; index < exactItemRecords.length; index += 1) {
-      exactItemResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
-      const record = extractCreatedRecord(exactItemResults[index]);
-      if (record) createdItems.push(record);
-    }
-    if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
-      progress.info('items', 'No items to create');
-    }
-    progress.progress(80);
+      for (let index = 0; index < exactBidderRecords.length; index += 1) {
+        const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
+        const record = extractCreatedRecord(oneResp);
+        if (record) seeded.push(record);
+      }
+      if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
+        progress.info('bidders', 'No bidders to create');
+      }
+      markSeedGroupDone();
+      return seeded;
+    };
+
+    const seedItems = async () => {
+      let seeded = [];
+      if (bulkItemRecords.length > 0) {
+        let bulkResp;
+        try {
+          bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+        } catch (err) {
+          if (!isItemNumberCollision(err)) throw err;
+          // Pre-seeded items (browser-fallback-created events) occupy our
+          // numbers — renumber past the highest existing one and retry once.
+          const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+          const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
+          const minPosted = bulkItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
+          const offset = maxExisting + 1 - minPosted;
+          if (offset <= 0) throw err; // collision isn't from pre-existing numbers — don't loop
+          progress.warn('items', `Item numbers collide with ${existing.length} pre-existing item(s) — renumbering bulk items to start at ${minPosted + offset} and retrying…`);
+          shiftBulkItemNumbers(recipe, offset);
+          bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+        }
+        seeded = seeded.concat(extractResourceItems(bulkResp));
+      }
+      const exactResults = [];
+      for (let index = 0; index < exactItemRecords.length; index += 1) {
+        exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
+        const record = extractCreatedRecord(exactResults[index]);
+        if (record) seeded.push(record);
+      }
+      if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
+        progress.info('items', 'No items to create');
+      }
+      markSeedGroupDone();
+      return { createdItems: seeded, exactItemResults: exactResults };
+    };
+
+    const [createdBidders, { createdItems, exactItemResults }] = await Promise.all([
+      seedBidders(),
+      seedItems(),
+    ]);
 
     // Map created items by their item_number for ticket-page quantity/donation
     // attachment. Bulk-created records carry item_number; exact ids come from
