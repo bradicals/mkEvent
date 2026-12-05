@@ -748,3 +748,43 @@ test('buildButlerCheckoutPostData computes totals from rows and JSON-stringifies
   const noType = fallback.buildButlerCheckoutPostData({ csrfToken: 't', bidderId: 1, scraped });
   assert.equal('customPaymentTypeId' in noType, false);
 });
+
+test('shouldBlockNonEssentialResource blocks media and analytics while keeping ClickBid, Stripe, and reCAPTCHA untouched', () => {
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://cbodev2.com/images/banner.jpg', 'image'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://fonts.gstatic.com/s/font.woff2', 'font'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://d2rlsrxdrfrrn2.cloudfront.net/font.woff2', 'font'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://www.googletagmanager.com/gtag/js?id=G-123', 'script'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://js.stripe.com/v3/', 'script'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://www.google.com/recaptcha/api.js', 'script'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://cbodev2.com/app/public/bidapp/ev/tickets/tix', 'document'), false);
+});
+
+test('createReusableCheckoutWorkerPool reuses browser contexts and clears cookies between checkouts', async () => {
+  let contextsCreated = 0;
+  let cookiesCleared = 0;
+  let closed = 0;
+  const fakeBrowser = {
+    newContext: async () => {
+      contextsCreated += 1;
+      return {
+        route: async () => {},
+        newPage: async () => ({ id: contextsCreated }),
+        clearCookies: async () => { cookiesCleared += 1; },
+        close: async () => { closed += 1; },
+      };
+    },
+  };
+  const refPage = { context: () => ({ browser: () => fakeBrowser }) };
+  const pool = await fallback.createReusableCheckoutWorkerPool(refPage, 1);
+
+  const s1 = await pool.acquire();
+  pool.release(s1);
+  const s2 = await pool.acquire();
+  pool.release(s2);
+  await pool.close();
+
+  assert.equal(contextsCreated, 1);
+  assert.equal(s1.page, s2.page);
+  assert.equal(cookiesCleared, 2);
+  assert.equal(closed, 1);
+});

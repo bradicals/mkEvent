@@ -827,3 +827,147 @@ test('httpApplyPostCreateActivity runs non-card ticket purchases even when #stri
   assert.equal(storePosts, 2);
   assert.equal(out.postCreateActivity.applied.length, 2);
 });
+
+test('httpApplyPostCreateActivity defers reCAPTCHA-blocked credit-card tickets while completing non-card tickets, bids, and donations over HTTP', async () => {
+  stripePublishableKeyCache.clear();
+  let createPaymentCalls = 0;
+  let storePosts = 0;
+  let bidPosts = 0;
+  let donationPosts = 0;
+
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix')) {
+      if ((opts.method || 'GET') === 'GET') {
+        return res({
+          status: 200,
+          body: `<div id="stripe-payment-form" data-organization-id="2716" data-event-id="5706"></div>
+                 <article class="ticket-container"><input class="counter" data-name="GA" data-type="individual" data-id="901" data-price="100.00" data-quantity="1" /></article>
+                 <section class="donation"><input class="donation-amount" data-name="Cash Donation" data-type="donation" data-id="561797" /></section>`,
+        });
+      }
+      storePosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix/validate')) return res({ status: 200, body: JSON.stringify({ valid: true }) });
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2716/key')) return res({ status: 200, body: JSON.stringify({ publicKey: 'pk_test_123' }) });
+    if (url.endsWith('/app/public/api/stripe/v3/organizations/2716/events/5706/create-payment')) {
+      createPaymentCalls += 1;
+      return res({ status: 400, body: JSON.stringify({ v2SiteKey: '6LdX-test', message: 'Check the "I\'m not a robot" box and submit the form again.' }) });
+    }
+    if (url.endsWith('/app/public/admin/qaev/manage-bidders')) return res({ status: 200, body: '<meta name="csrf-token" content="LAR_CSRF">' });
+    if (url.includes('/manage-bidders/bidders/') && url.endsWith('/login-as-bidder')) {
+      return res({ status: 200, body: JSON.stringify({ url: 'https://cbodev2.com/app/public/bidapp/qaev/login-as-bidder', token: 'tok_1' }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/login-as-bidder')) {
+      return res({ status: 200, body: '<meta name="csrf-token" content="BIDDER_META">' });
+    }
+    if (url.includes('/app/public/bidapp/qaev/auction/bids/')) {
+      bidPosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.includes('/app/public/bidapp/qaev/donate/')) {
+      donationPosts += 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const out = await httpApplyPostCreateActivity({
+    baseUrl: 'https://cbodev2.com', organizationId: '2716', adminEmail: 'a', adminPassword: 'p',
+    eventId: '5706', eventSlug: 'qaev',
+    ticketPages: {
+      enabled: true,
+      pages: [{ formName: 'tix', settings: { check: true, creditCard: true }, individualTickets: [{ name: 'GA', price: 100, ticketsPerPurchase: 1 }] }],
+    },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: {
+        enabled: true, pageIndex: 0, targetMode: 'specific', targetType: 'individual-ticket', targetIndex: 0,
+        quantity: 1, donationPurchaseCount: 1, donationAmount: 50, paymentMix: { check: 1, credit_card: 2 },
+      },
+      auctionActivity: { enabled: true, bidCount: 2, maxBidCount: 0, includeSilent: true, includeLive: false },
+      donationActivity: { enabled: true, donationCount: 1, amountMin: 25, amountMax: 50, anonymousRate: 0 },
+    },
+    bidders: [{ id: 101, first_name: 'A', last_name: 'One' }, { id: 102, first_name: 'B', last_name: 'Two' }],
+    items: [
+      { id: 501, item_name: 'Silent 1', item_type_id: 10, starting_bid: 25, bid_increment: 5 },
+      { id: 503, item_name: 'Donate 1', item_type_id: 30 },
+    ],
+  }, { fetchImpl, allowlist: new Set(['cbodev2.com']), purchaseConcurrency: 1 });
+
+  assert.equal(out.postCreateActivity.warnings.length, 0);
+  assert.equal(storePosts, 1, 'check purchase should still complete over HTTP');
+  assert.equal(bidPosts, 2, 'bids should complete over HTTP');
+  assert.equal(donationPosts, 1, 'donations should complete over HTTP');
+  assert.equal(createPaymentCalls, 1, 'reCAPTCHA block should stop retries and defer remaining CC purchases immediately');
+  assert.equal(out.postCreateActivity.browserRetryTicketPurchases.count, 2);
+  assert.equal(out.postCreateActivity.browserRetryTicketPurchases.donationCount, 1);
+  assert.equal(out.postCreateActivity.browserRetryTicketPurchases.requiresInteractiveRecaptcha, true);
+  assert.equal(out.postCreateActivity.browserRetryTicketPurchases.publicUrl, 'https://cbodev2.com/app/public/bidapp/qaev/tickets/tix');
+  assert.equal(out.postCreateActivity.browserRetryTicketPurchases.ordinals.length, 2);
+});
+
+test('httpApplyPostCreateActivity runs tickets, bids, and donations concurrently and prioritizes bidders in butler checkouts', async () => {
+  const checkedButlerBidders = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix')) {
+      if ((opts.method || 'GET') === 'GET') {
+        return res({ status: 200, body: '<article class="ticket-container"><input class="counter" data-name="GA" data-type="individual" data-id="901" data-price="100.00" data-quantity="1" /></article>' });
+      }
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+      await delay(40);
+      inFlight -= 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/tickets/tix/validate')) return res({ status: 200, body: JSON.stringify({ valid: true }) });
+    if (url.endsWith('/app/public/admin/qaev/manage-bidders')) return res({ status: 200, body: '<meta name="csrf-token" content="LAR_CSRF">' });
+    if (url.includes('/manage-bidders/bidders/') && url.endsWith('/login-as-bidder')) {
+      return res({ status: 200, body: JSON.stringify({ url: 'https://cbodev2.com/app/public/bidapp/qaev/login-as-bidder', token: 'tok' }) });
+    }
+    if (url.endsWith('/app/public/bidapp/qaev/login-as-bidder')) return res({ status: 200, body: '<meta name="csrf-token" content="BIDDER_META">' });
+    if (url.includes('/app/public/bidapp/qaev/auction/bids/') || url.includes('/app/public/bidapp/qaev/donate/')) {
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+      await delay(40);
+      inFlight -= 1;
+      return res({ status: 200, body: JSON.stringify({ success: true }) });
+    }
+    if (url.includes('/admin/auction_settings.php')) return res({ status: 200, body: '<div class="custom-payment-type-row" data-id="77"><input name="custom-payment-type" value="Venmo"></div>' });
+    if (url.endsWith('/ajax/butler/event-utilities.php')) {
+      const m = String(opts.body).match(/bidder_id=(\d+)/);
+      checkedButlerBidders.push(Number(m[1]));
+      return res({ status: 200, body: JSON.stringify({ bidder: { winning: { before_closing: [{ id: 1 }] }, checkout_queue_exists: false } }) });
+    }
+    if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="BUTLER_CSRF">' });
+    if (url.endsWith('/ajax/butler/checkout.php')) return res({ status: 200, body: JSON.stringify({ success: true }) });
+    if (url.endsWith('/butler/checkout.php')) return res({ status: 200, body: '<input name="first-name" value="A"><input name="last-name" value="B"><input type="checkbox" class="item-row" checked data-item-id="501" data-bid-id="1" data-sub-total="50" data-tax-amount="0" data-type-id="10">' });
+    return res({ status: 404 });
+  });
+
+  const out = await httpApplyPostCreateActivity({
+    baseUrl: 'https://cbodev2.com', organizationId: '2716', adminEmail: 'a', adminPassword: 'p',
+    eventId: '5706', eventSlug: 'qaev',
+    ticketPages: { enabled: true, pages: [{ formName: 'tix', settings: { check: true }, individualTickets: [{ name: 'GA', price: 100, ticketsPerPurchase: 1 }] }] },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, pageIndex: 0, targetMode: 'specific', targetType: 'individual-ticket', targetIndex: 0, quantity: 1, paymentMix: { check: 1 } },
+      auctionActivity: { enabled: true, bidCount: 1, maxBidCount: 0, includeSilent: true, includeLive: false },
+      donationActivity: { enabled: true, donationCount: 1, amountMin: 25, amountMax: 25, anonymousRate: 0 },
+      butlerCheckouts: { enabled: true, perType: { Venmo: 1 } },
+    },
+    bidders: [{ id: 101, first_name: 'A', last_name: 'One' }, { id: 102, first_name: 'B', last_name: 'Two' }],
+    items: [
+      { id: 501, item_name: 'Silent 1', item_type_id: 10, starting_bid: 25, bid_increment: 5 },
+      { id: 503, item_name: 'Donate 1', item_type_id: 30 },
+    ],
+  }, { fetchImpl, allowlist: new Set(['cbodev2.com']) });
+
+  assert.equal(out.postCreateActivity.warnings.length, 0);
+  assert.ok(maxInFlight >= 2, `expected concurrent cross-section requests, got maxInFlight=${maxInFlight}`);
+  assert.equal(checkedButlerBidders.length, 1);
+});

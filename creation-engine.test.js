@@ -1118,3 +1118,57 @@ test('createEvent tries HTTP post-create activity first and falls back to browse
   await engine.createEvent(config, recipe, noopProgress());
   assert.equal(browserCalls, 1);
 });
+
+test('createEvent hands only deferred credit-card ticket purchases to browser fallback with skipAdminLogin and headed flag', async () => {
+  let capturedBrowserPayload = null;
+  model.httpCreateEvent = async () => ({ ok: true, eventId: '8002', eventSlug: 'splitcc', adminUrl: 'https://cbodev2.com/events/splitcc' });
+  model.httpApplyPostCreateActivity = async () => ({
+    ok: true,
+    postCreateActivity: {
+      applied: [{ section: 'ticketPurchase', paymentMethod: 'check' }, { section: 'auctionActivity' }],
+      skipped: [],
+      warnings: [],
+      browserRetryTicketPurchases: {
+        count: 2,
+        donationCount: 1,
+        donationAmount: 50,
+        formName: 'tix',
+        publicUrl: 'https://cbodev2.com/app/public/bidapp/splitcc/tickets/tix',
+        requiresInteractiveRecaptcha: true,
+        reason: 'reCAPTCHA required',
+        ordinals: [{ purchaseIndex: 1, addDonation: true }, { purchaseIndex: 2, addDonation: false }],
+      },
+    },
+  });
+  model.browserFallbackApplyPostCreateActivity = async (_proxyUrl, payload) => {
+    capturedBrowserPayload = payload;
+    return { ok: true, postCreateActivity: { applied: [{ section: 'ticketPurchase' }, { section: 'ticketPurchase' }], skipped: [], warnings: [] } };
+  };
+
+  const config = {
+    api: { env: 'dev2', organizationId: '2716', orgToken: 'tok', proxyUrl: 'http://localhost:9999/proxy', adminEmail: 'a@b.c', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'SplitCC', slug: 'splitcc', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, paymentMix: { check: 1, credit_card: 2 }, donationPurchaseCount: 1, donationAmount: 50 },
+      auctionActivity: { enabled: true, bidCount: 2 },
+      donationActivity: { enabled: true, donationCount: 1 },
+      butlerCheckouts: { enabled: true, perType: { Venmo: 1 } },
+    },
+  };
+  const recipe = model.buildRecipe(config);
+  await engine.createEvent(config, recipe, noopProgress());
+
+  assert.ok(capturedBrowserPayload, 'scoped browser fallback should be called for deferred CC purchases');
+  assert.equal(capturedBrowserPayload.skipAdminLogin, true);
+  assert.equal(capturedBrowserPayload.skipDirectStripe, true);
+  assert.equal(capturedBrowserPayload.headed, true);
+  assert.equal(capturedBrowserPayload.requiresInteractiveRecaptcha, true);
+  assert.equal(capturedBrowserPayload.publicTicketUrl, 'https://cbodev2.com/app/public/bidapp/splitcc/tickets/tix');
+  assert.deepEqual(capturedBrowserPayload.postCreateActivity.ticketPurchases.paymentMix, { credit_card: 2, check: 0, cash: 0, invoice: 0 });
+  assert.equal(capturedBrowserPayload.postCreateActivity.auctionActivity.enabled, false);
+  assert.equal(capturedBrowserPayload.postCreateActivity.donationActivity.enabled, false);
+  assert.equal(capturedBrowserPayload.postCreateActivity.butlerCheckouts.enabled, false);
+});

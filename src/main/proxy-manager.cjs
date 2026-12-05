@@ -77,7 +77,8 @@ function browserFallbackScriptPath() {
 
 const HEADED_2FA_HOSTS = new Set(['cboca.io']);
 
-function shouldLaunchHeaded(baseUrl, env = process.env) {
+function shouldLaunchHeaded(baseUrl, env = process.env, payload = null) {
+  if (payload && payload.headed === true) return true;
   const explicit = env && env.MKEVENT_HEADED;
   if (explicit !== undefined && explicit !== '') {
     return explicit !== '0' && String(explicit).toLowerCase() !== 'false';
@@ -106,7 +107,7 @@ function makeRunBrowserFallback(log) {
       }
 
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
-      if (shouldLaunchHeaded(payload.baseUrl)) env.MKEVENT_HEADED = '1';
+      if (shouldLaunchHeaded(payload.baseUrl, process.env, payload)) env.MKEVENT_HEADED = '1';
       else delete env.MKEVENT_HEADED;
       // Give the fallback a real, writable place for failure screenshots
       // instead of its hardcoded default.

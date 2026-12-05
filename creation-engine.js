@@ -494,7 +494,7 @@
       this.progress = progress;
     }
 
-    async apply(config, recipe, eventId, bidders, items) {
+    async apply(config, recipe, eventId, bidders, items, extraPayload = {}) {
       const fallbackResult = await MODEL.browserFallbackApplyPostCreateActivity(config.api.proxyUrl, {
         baseUrl: recipe.environment.baseUrl,
         organizationId: recipe.environment.organizationId,
@@ -507,6 +507,7 @@
         postCreateActivity: recipe.postCreateActivity,
         bidders,
         items,
+        ...extraPayload,
       });
 
       const result = fallbackResult.postCreateActivity || fallbackResult;
@@ -854,6 +855,54 @@
           const pcaLabel = (e) => [e.section, e.formName, e.target, e.bidder, e.item, e.name].filter(Boolean).join(' · ');
           (pca.warnings || []).forEach((w) => progress.warn('post-create', `⚠ ${pcaLabel(w)}${pcaLabel(w) ? ': ' : ''}${w.message || 'unspecified warning'}`));
           (pca.skipped || []).forEach((s) => progress.info('post-create', `↷ skipped ${pcaLabel(s)}${pcaLabel(s) ? ': ' : ''}${s.reason || ''}`));
+
+          const retryCc = pca.browserRetryTicketPurchases;
+          if (retryCc && retryCc.count > 0) {
+            progress.info(
+              'post-create',
+              `Handing ${retryCc.count} credit-card ticket purchase(s) to browser checkout${retryCc.requiresInteractiveRecaptcha ? ' (headed for reCAPTCHA)' : ''}…`,
+            );
+            const scopedRecipe = {
+              ...recipe,
+              postCreateActivity: {
+                ...recipe.postCreateActivity,
+                enabled: true,
+                ticketPurchases: {
+                  ...(recipe.postCreateActivity?.ticketPurchases || {}),
+                  enabled: true,
+                  purchaseCount: retryCc.count,
+                  donationPurchaseCount: retryCc.donationCount || 0,
+                  addDonation: (retryCc.donationCount || 0) > 0,
+                  donationAmount: retryCc.donationAmount ?? recipe.postCreateActivity?.ticketPurchases?.donationAmount ?? 0,
+                  paymentMethod: 'credit_card',
+                  paymentMix: {
+                    credit_card: retryCc.count,
+                    check: 0,
+                    cash: 0,
+                    invoice: 0,
+                  },
+                },
+                auctionActivity: { enabled: false },
+                donationActivity: { enabled: false },
+                butlerCheckouts: { enabled: false },
+              },
+            };
+            await new BrowserPostCreateActivityAdapter(progress).apply(
+              config,
+              scopedRecipe,
+              eventId,
+              [],
+              [],
+              {
+                skipAdminLogin: true,
+                skipDirectStripe: true,
+                publicTicketUrl: retryCc.publicUrl || '',
+                headed: Boolean(retryCc.requiresInteractiveRecaptcha),
+                requiresInteractiveRecaptcha: Boolean(retryCc.requiresInteractiveRecaptcha),
+                purchaseOrdinals: retryCc.ordinals || null,
+              },
+            );
+          }
         } catch (httpErr) {
           progress.info('post-create', `HTTP post-create activity failed (${httpErr.message}); using browser fallback…`);
           await new BrowserPostCreateActivityAdapter(progress).apply(config, recipe, eventId, createdBidders, createdItems);

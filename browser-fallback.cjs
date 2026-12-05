@@ -1111,67 +1111,148 @@ async function gotoResolvedPublicTicketPage(page, publicUrl) {
   await acceptCookieBannerIfPresent(page);
 }
 
+const PUBLIC_TICKET_FORM_INFLIGHT = new Map();
+
+function shouldBlockNonEssentialResource(urlStr, resourceType) {
+  const type = String(resourceType || '').toLowerCase();
+  const url = String(urlStr || '').toLowerCase();
+  // Never interfere with Stripe or Google reCAPTCHA resources.
+  if (url.includes('stripe.com') || url.includes('stripe.network') || url.includes('recaptcha') || url.includes('gstatic.com')) {
+    return false;
+  }
+  if (type === 'image' || type === 'media' || type === 'font') {
+    return true;
+  }
+  if (url.includes('googletagmanager.com') || url.includes('google-analytics.com') || url.includes('kit.fontawesome.com')) {
+    return true;
+  }
+  return false;
+}
+
+async function createReusableCheckoutWorkerPool(referencePage, size, { blockNonEssential = true } = {}) {
+  const currentContext = referencePage.context();
+  const browser = typeof currentContext.browser === 'function' ? currentContext.browser() : null;
+  if (!browser || typeof browser.newContext !== 'function') {
+    return null;
+  }
+  const slotCount = Math.max(1, Number(size) || 1);
+  const idle = [];
+  const all = [];
+  const waiters = [];
+
+  for (let i = 0; i < slotCount; i += 1) {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    if (blockNonEssential && typeof context.route === 'function') {
+      await context.route('**/*', (route) => {
+        const req = route.request();
+        if (shouldBlockNonEssentialResource(req.url(), req.resourceType())) {
+          return route.abort();
+        }
+        return route.continue();
+      });
+    }
+    const page = await context.newPage();
+    const slot = { context, page };
+    idle.push(slot);
+    all.push(slot);
+  }
+
+  return {
+    async acquire() {
+      const slot = idle.length > 0
+        ? idle.pop()
+        : await new Promise((resolve) => waiters.push(resolve));
+      if (typeof slot.context.clearCookies === 'function') {
+        await slot.context.clearCookies().catch(() => undefined);
+      }
+      return slot;
+    },
+    release(slot) {
+      if (waiters.length > 0) {
+        waiters.shift()(slot);
+      } else {
+        idle.push(slot);
+      }
+    },
+    async close() {
+      await Promise.all(all.map((slot) => slot.context.close().catch(() => undefined)));
+    },
+  };
+}
+
 async function getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName) {
   const cacheKey = publicTicketFormCacheKey(baseUrl, eventSlug, formName);
   if (PUBLIC_TICKET_FORM_CACHE.has(cacheKey)) {
     return cloneJson(PUBLIC_TICKET_FORM_CACHE.get(cacheKey));
   }
-
-  const publicUrl = await gotoPublicTicketPage(page, baseUrl, eventSlug, formName);
-  const snapshot = await page.evaluate(() => {
-    const stripePaymentForm = document.querySelector('#stripe-payment-form');
-    const extractQuestions = (scope) => {
-      if (!scope) return [];
-      return Array.from(scope.querySelectorAll('.custom-question, .custom-question-response')).flatMap((question) => {
-        const questionId = question.dataset.id;
-        if (!questionId) return [];
-        let answer = '';
-        if (question.tagName === 'SELECT') {
-          const option = Array.from(question.options || []).find((entry) => entry.value && entry.value.trim());
-          answer = option ? option.value : '';
-        } else {
-          answer = 'QA Automation';
-        }
-        return answer ? [{ questionId, answer }] : [];
-      });
-    };
-
-    const buildTarget = (element, purchaseType) => ({
-      purchaseType,
-      dataset: { ...element.dataset },
-      questions: extractQuestions(element.closest('.ticket-container')),
-    });
-
-    return {
-      organizationId: stripePaymentForm?.dataset.organizationId || '',
-      eventId: stripePaymentForm?.dataset.eventId || '',
-      targets: {
-        individual: Array.from(document.querySelectorAll('.counter'))
-          .filter((counter) => counter.dataset.type === 'individual')
-          .map((counter) => buildTarget(counter, 'individual')),
-        sponsor: Array.from(document.querySelectorAll('.counter'))
-          .filter((counter) => counter.dataset.type === 'sponsor')
-          .map((counter) => buildTarget(counter, 'sponsor')),
-        underwriting: Array.from(document.querySelectorAll('.underwriting-ticket-checkbox'))
-          .map((checkbox) => buildTarget(checkbox, 'underwriting')),
-      },
-      donations: Array.from(document.querySelectorAll('.donation-amount')).map((input) => ({
-        dataset: { ...input.dataset },
-        questions: extractQuestions(input.closest('.ticket-container')),
-      })),
-      hasDonationSection: Boolean(document.querySelector(
-        'section.donation .ticket-container, section.donation .donation-amount, .page.donation .ticket-container, .page.donation .donation-amount'
-      )),
-    };
-  });
-
-  if (!snapshot.organizationId || !snapshot.eventId) {
-    throw new Error(`Could not resolve Stripe ticket form metadata for ${formName || 'tix'}.`);
+  if (PUBLIC_TICKET_FORM_INFLIGHT.has(cacheKey)) {
+    const shared = await PUBLIC_TICKET_FORM_INFLIGHT.get(cacheKey);
+    return cloneJson(shared);
   }
 
-  snapshot.publicUrl = publicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName);
-  PUBLIC_TICKET_FORM_CACHE.set(cacheKey, snapshot);
-  return cloneJson(snapshot);
+  const inflight = (async () => {
+    const publicUrl = await gotoPublicTicketPage(page, baseUrl, eventSlug, formName);
+    const snapshot = await page.evaluate(() => {
+      const stripePaymentForm = document.querySelector('#stripe-payment-form');
+      const extractQuestions = (scope) => {
+        if (!scope) return [];
+        return Array.from(scope.querySelectorAll('.custom-question, .custom-question-response')).flatMap((question) => {
+          const questionId = question.dataset.id;
+          if (!questionId) return [];
+          let answer = '';
+          if (question.tagName === 'SELECT') {
+            const option = Array.from(question.options || []).find((entry) => entry.value && entry.value.trim());
+            answer = option ? option.value : '';
+          } else {
+            answer = 'QA Automation';
+          }
+          return answer ? [{ questionId, answer }] : [];
+        });
+      };
+
+      const buildTarget = (element, purchaseType) => ({
+        purchaseType,
+        dataset: { ...element.dataset },
+        questions: extractQuestions(element.closest('.ticket-container')),
+      });
+
+      return {
+        organizationId: stripePaymentForm?.dataset.organizationId || '',
+        eventId: stripePaymentForm?.dataset.eventId || '',
+        targets: {
+          individual: Array.from(document.querySelectorAll('.counter'))
+            .filter((counter) => counter.dataset.type === 'individual')
+            .map((counter) => buildTarget(counter, 'individual')),
+          sponsor: Array.from(document.querySelectorAll('.counter'))
+            .filter((counter) => counter.dataset.type === 'sponsor')
+            .map((counter) => buildTarget(counter, 'sponsor')),
+          underwriting: Array.from(document.querySelectorAll('.underwriting-ticket-checkbox'))
+            .map((checkbox) => buildTarget(checkbox, 'underwriting')),
+        },
+        donations: Array.from(document.querySelectorAll('.donation-amount')).map((input) => ({
+          dataset: { ...input.dataset },
+          questions: extractQuestions(input.closest('.ticket-container')),
+        })),
+        hasDonationSection: Boolean(document.querySelector(
+          'section.donation .ticket-container, section.donation .donation-amount, .page.donation .ticket-container, .page.donation .donation-amount'
+        )),
+      };
+    });
+
+    if (!snapshot.organizationId || !snapshot.eventId) {
+      throw new Error(`Could not resolve Stripe ticket form metadata for ${formName || 'tix'}.`);
+    }
+
+    snapshot.publicUrl = publicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName);
+    PUBLIC_TICKET_FORM_CACHE.set(cacheKey, snapshot);
+    return snapshot;
+  })().finally(() => {
+    PUBLIC_TICKET_FORM_INFLIGHT.delete(cacheKey);
+  });
+
+  PUBLIC_TICKET_FORM_INFLIGHT.set(cacheKey, inflight);
+  const resolved = await inflight;
+  return cloneJson(resolved);
 }
 
 // Map the historic label argument to the stable data-target value used in the
@@ -1341,7 +1422,7 @@ async function fillStripeCard(page, cardNumber = '4242424242424242', expiry = '1
   await page.locator('button.submit-payment').waitFor({ state: 'visible', timeout: 10000 });
 }
 
-async function completeTicketCheckout(page) {
+async function completeTicketCheckout(page, { interactiveRecaptcha = false } = {}) {
   const submitButton = page.locator('button.submit-payment');
   await submitButton.scrollIntoViewIfNeeded();
   await submitButton.click();
@@ -1369,7 +1450,10 @@ async function completeTicketCheckout(page) {
   if (modalVisible) {
     await page.locator('.confirm-checkout').click();
   }
-  await page.waitForURL(/confirmation/, { timeout: 30000 });
+  if (interactiveRecaptcha) {
+    process.stderr.write('[fallback] Waiting for checkout confirmation (complete any reCAPTCHA prompt in the browser window if shown)…\n');
+  }
+  await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
   await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
 }
 
@@ -2517,41 +2601,49 @@ async function createTemporaryCheckoutPage(referencePage) {
   };
 }
 
-async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, purchaseOrdinal = 0, addDonation = false) {
+async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, purchaseOrdinal = 0, addDonation = false, options = {}) {
   const purchase = postCreateActivity.ticketPurchases;
   const { purchaser, guestSeeds } = buildTicketPurchaseSeedData(postCreateActivity, resolvedTarget, purchaseOrdinal);
   const formName = resolvedTarget.formName;
   let donationWarning = null;
-  const snapshot = await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName);
-  if (addDonation && !snapshot.hasDonationSection) {
-    donationWarning = 'Donation was requested, but no donation section was available on the public ticket page. Completed credit-card ticket purchase without donation via direct Stripe.';
-  }
-  const shouldAttemptDirectStripe = !addDonation || Boolean(donationWarning) || Boolean(snapshot.donations?.length);
+  let resolvedPublicUrl = options.publicTicketUrl || '';
 
-  if (shouldAttemptDirectStripe) {
-    try {
-      const result = await performDirectStripeTicketPurchase(
-        page,
-        baseUrl,
-        eventSlug,
-        postCreateActivity,
-        resolvedTarget,
-        purchaseOrdinal,
-        Boolean(addDonation && !donationWarning),
-      );
-      if (donationWarning) {
-        return { ...result, warning: donationWarning };
+  if (!options.skipDirectStripe) {
+    const snapshot = await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName);
+    resolvedPublicUrl = snapshot.publicUrl || resolvedPublicUrl;
+    if (addDonation && !snapshot.hasDonationSection) {
+      donationWarning = 'Donation was requested, but no donation section was available on the public ticket page. Completed credit-card ticket purchase without donation via direct Stripe.';
+    }
+    const shouldAttemptDirectStripe = !addDonation || Boolean(donationWarning) || Boolean(snapshot.donations?.length);
+
+    if (shouldAttemptDirectStripe) {
+      try {
+        const result = await performDirectStripeTicketPurchase(
+          page,
+          baseUrl,
+          eventSlug,
+          postCreateActivity,
+          resolvedTarget,
+          purchaseOrdinal,
+          Boolean(addDonation && !donationWarning),
+        );
+        if (donationWarning) {
+          return { ...result, warning: donationWarning };
+        }
+        return result;
+      } catch (error) {
+        process.stderr.write(`[fallback] Direct Stripe ticket purchase failed; falling back to browser checkout: ${error.message}\n`);
       }
-      return result;
-    } catch (error) {
-      process.stderr.write(`[fallback] Direct Stripe ticket purchase failed; falling back to browser checkout: ${error.message}\n`);
     }
   }
 
-  const checkoutSession = await createTemporaryCheckoutPage(page);
+  const pooledSlot = options.checkoutPool ? await options.checkoutPool.acquire() : null;
+  const checkoutSession = pooledSlot
+    ? { page: pooledSlot.page, close: async () => options.checkoutPool.release(pooledSlot) }
+    : await createTemporaryCheckoutPage(page);
   const checkoutPage = checkoutSession.page;
   try {
-    await gotoResolvedPublicTicketPage(checkoutPage, snapshot.publicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName));
+    await gotoResolvedPublicTicketPage(checkoutPage, resolvedPublicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName));
     await navigateTicketPurchaseSection(checkoutPage, 'Tickets');
 
     if (resolvedTarget.targetType === 'sponsor-ticket') {
@@ -2586,7 +2678,7 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
     await fillPurchaserDetails(checkoutPage, purchaser);
     await selectCreditCard(checkoutPage);
     await fillStripeCard(checkoutPage);
-    await completeTicketCheckout(checkoutPage);
+    await completeTicketCheckout(checkoutPage, { interactiveRecaptcha: Boolean(options.requiresInteractiveRecaptcha) });
 
     return {
       purchaser,
@@ -2634,7 +2726,7 @@ function ticketPurchaseConcurrencyForPlan(executionPlan) {
     : API_TICKET_PURCHASE_CONCURRENCY;
 }
 
-async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActivity, ticketPages, bidders = [], items = []) {
+async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActivity, ticketPages, bidders = [], items = [], options = {}) {
   const normalized = postCreateActivity || {};
   if (normalized.enabled === false) {
     return { applied: [], skipped: [{ section: 'postCreateActivity', reason: 'disabled' }], warnings: [] };
@@ -2654,7 +2746,7 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
       const executionPlan = buildTicketPurchaseExecutionPlan(normalized.ticketPurchases);
       const supportedExecutionPlan = executionPlan.filter((method) => paymentSupport[method] !== false);
       const skippedMethods = executionPlan.filter((method) => paymentSupport[method] === false);
-      if (supportedExecutionPlan.length > 0) {
+      if (supportedExecutionPlan.length > 0 && !(options.skipDirectStripe && options.publicTicketUrl)) {
         await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, resolvedTarget.formName).catch(() => undefined);
       }
       if (skippedMethods.length > 0) {
@@ -2671,70 +2763,83 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
           });
         });
       }
-      const concurrency = ticketPurchaseConcurrencyForPlan(supportedExecutionPlan);
+      const baseConcurrency = ticketPurchaseConcurrencyForPlan(supportedExecutionPlan);
+      const concurrency = options.requiresInteractiveRecaptcha ? 1 : baseConcurrency;
+      const customOrdinals = Array.isArray(options.purchaseOrdinals) && options.purchaseOrdinals.length === supportedExecutionPlan.length
+        ? options.purchaseOrdinals
+        : null;
       // The first donationPurchaseCount credit-card purchases also add a donation.
-      const donationFlags = assignDonationFlags(supportedExecutionPlan, normalized.ticketPurchases?.donationPurchaseCount);
+      const donationFlags = customOrdinals
+        ? customOrdinals.map((o) => Boolean(o.addDonation))
+        : assignDonationFlags(supportedExecutionPlan, normalized.ticketPurchases?.donationPurchaseCount);
       const donatingCount = donationFlags.filter(Boolean).length;
-      process.stderr.write(`[fallback] Ticket purchase execution plan: ${supportedExecutionPlan.length} supported purchase(s), concurrency=${concurrency}, donating=${donatingCount}\n`);
+      const hasBrowserCards = supportedExecutionPlan.some((method) => shouldUseBrowserCheckout(method));
+      const checkoutPool = hasBrowserCards
+        ? await createReusableCheckoutWorkerPool(page, concurrency, { blockNonEssential: true })
+        : null;
+      process.stderr.write(`[fallback] Ticket purchase execution plan: ${supportedExecutionPlan.length} supported purchase(s), concurrency=${concurrency}, donating=${donatingCount}, skipDirectStripe=${Boolean(options.skipDirectStripe)}\n`);
       const ticketStartedAt = Date.now();
-      const purchaseResults = await mapWithConcurrency(supportedExecutionPlan, concurrency, async (paymentMethod, purchaseIndex) => {
-        const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseIndex);
-        const useApi = !shouldUseBrowserCheckout(paymentMethod);
-        const addDonation = donationFlags[purchaseIndex] === true;
-        try {
-          // Retry a flaky checkout up to 2 extra times. Browser purchases build a
-          // fresh checkout page per attempt (createTemporaryCheckoutPage), and API
-          // purchases are stateless, so a retry is a clean re-attempt.
-          const result = await withRetry(
-            () => (useApi
-              ? performApiTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, paymentMethod, purchaseIndex)
-              : performSeededTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, purchaseIndex, addDonation)),
-            {
-              attempts: 3,
-              // A ticket page that never rendered its "Add" control is a deterministic
-              // page-state failure (broken/blocked assets), not a flaky checkout —
-              // retrying just burns ~30s more per attempt, so veto it.
-              shouldRetry: (err) => !err?.ticketPageUnavailable,
-              onRetry: (err, attempt) => process.stderr.write(
-                `[fallback] Purchase ${purchaseIndex + 1} attempt ${attempt} failed (${err.message}); retrying…\n`,
-              ),
-            },
-          );
-          return {
-            applied: {
-            section: 'ticketPurchase',
-            formName: resolvedTarget.formName,
-            target: purchaseTarget.targetLabel,
-            paymentMethod,
-            via: result.via || (useApi ? 'api' : 'browser-ui'),
-            purchaserEmail: result.purchaser.email,
-            guests: result.guestCount,
-            donation: result.donationApplied ? normalized.ticketPurchases.donationAmount : 0,
-            },
-            warning: result.warning ? {
+      let purchaseResults = [];
+      try {
+        purchaseResults = await mapWithConcurrency(supportedExecutionPlan, concurrency, async (paymentMethod, idx) => {
+          const purchaseOrdinal = customOrdinals ? Number(customOrdinals[idx].purchaseIndex) : idx;
+          const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal);
+          const useApi = !shouldUseBrowserCheckout(paymentMethod);
+          const addDonation = donationFlags[idx] === true;
+          try {
+            const result = await withRetry(
+              () => (useApi
+                ? performApiTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, paymentMethod, purchaseOrdinal)
+                : performSeededTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, purchaseOrdinal, addDonation, {
+                  ...options,
+                  checkoutPool,
+                })),
+              {
+                attempts: options.requiresInteractiveRecaptcha ? 1 : 3,
+                shouldRetry: (err) => !err?.ticketPageUnavailable,
+                onRetry: (err, attempt) => process.stderr.write(
+                  `[fallback] Purchase ${purchaseOrdinal + 1} attempt ${attempt} failed (${err.message}); retrying…\n`,
+                ),
+              },
+            );
+            return {
+              applied: {
               section: 'ticketPurchase',
               formName: resolvedTarget.formName,
               target: purchaseTarget.targetLabel,
-              message: result.warning,
-            } : null,
-          };
-        } catch (error) {
-          return {
-            warning: {
-            section: 'ticketPurchase',
-            formName: resolvedTarget.formName,
-            target: purchaseTarget.targetLabel,
-            message: `Purchase ${purchaseIndex + 1} failed: ${error.message}`,
-            },
-            skipped: {
-            section: 'ticketPurchase',
-            formName: resolvedTarget.formName,
-            target: purchaseTarget.targetLabel,
-            reason: `purchase ${purchaseIndex + 1} failed`,
-            },
-          };
-        }
-      });
+              paymentMethod,
+              via: result.via || (useApi ? 'api' : 'browser-ui'),
+              purchaserEmail: result.purchaser.email,
+              guests: result.guestCount,
+              donation: result.donationApplied ? normalized.ticketPurchases.donationAmount : 0,
+              },
+              warning: result.warning ? {
+                section: 'ticketPurchase',
+                formName: resolvedTarget.formName,
+                target: purchaseTarget.targetLabel,
+                message: result.warning,
+              } : null,
+            };
+          } catch (error) {
+            return {
+              warning: {
+              section: 'ticketPurchase',
+              formName: resolvedTarget.formName,
+              target: purchaseTarget.targetLabel,
+              message: `Purchase ${purchaseOrdinal + 1} failed: ${error.message}`,
+              },
+              skipped: {
+              section: 'ticketPurchase',
+              formName: resolvedTarget.formName,
+              target: purchaseTarget.targetLabel,
+              reason: `purchase ${purchaseOrdinal + 1} failed`,
+              },
+            };
+          }
+        });
+      } finally {
+        if (checkoutPool) await checkoutPool.close().catch(() => undefined);
+      }
       purchaseResults.forEach((result) => {
         if (!result) return;
         if (result.applied) applied.push(result.applied);
@@ -3414,16 +3519,30 @@ async function applyStandalonePostCreateActivity(payload) {
     throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
   }
 
+  const pca = payload.postCreateActivity || {};
+  const needsAdminSession = !(
+    payload.skipAdminLogin
+    && payload.publicTicketUrl
+    && !pca.auctionActivity?.enabled
+    && !pca.donationActivity?.enabled
+    && !pca.butlerCheckouts?.enabled
+  );
+
+  const launchHeaded = HEADED || Boolean(payload.headed);
   const browser = await browserType.launch({
-    headless: !HEADED,
+    headless: !launchHeaded,
     args: ['--ignore-certificate-errors'],
   });
   const page = await browser.newPage();
 
   try {
-    await loginToAdminSession(page, payload);
-    await ensureSessionEventContext(page, payload);
-    await switchToEvent(page, payload.baseUrl, payload.eventId);
+    if (needsAdminSession) {
+      await loginToAdminSession(page, payload);
+      await ensureSessionEventContext(page, payload);
+      await switchToEvent(page, payload.baseUrl, payload.eventId);
+    } else {
+      process.stderr.write(`[fallback] Skipping admin login for scoped public ticket checkout: ${payload.publicTicketUrl}\n`);
+    }
     const result = await applyPostCreateActivity(
       page,
       payload.baseUrl,
@@ -3432,6 +3551,12 @@ async function applyStandalonePostCreateActivity(payload) {
       payload.ticketPages,
       payload.bidders,
       payload.items,
+      {
+        publicTicketUrl: payload.publicTicketUrl || '',
+        skipDirectStripe: Boolean(payload.skipDirectStripe),
+        requiresInteractiveRecaptcha: Boolean(payload.requiresInteractiveRecaptcha),
+        purchaseOrdinals: payload.purchaseOrdinals || null,
+      },
     );
     return {
       ok: true,
@@ -3480,7 +3605,9 @@ module.exports = {
   scrapeButlerCheckoutPage,
   buildTicketPageItemAttachmentPlans,
   createBidderSessionCache,
+  createReusableCheckoutWorkerPool,
   createTemporaryCheckoutPage,
+  shouldBlockNonEssentialResource,
   gotoResolvedPublicTicketPage,
   chooseBidderForAuctionItem,
   filterPostCreateAuctionItems,
