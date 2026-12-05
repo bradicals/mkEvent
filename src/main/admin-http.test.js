@@ -1,7 +1,7 @@
 // src/main/admin-http.test.js
 const test = require('node:test');
 const assert = require('node:assert');
-const { createJar, scrapeLoginForm, scrapeOrgForm, adminLogin, assertAllowed } = require('./admin-http.cjs');
+const { createJar, scrapeLoginForm, scrapeOrgForm, adminLogin, assertAllowed, requestLoginAsBidderToken } = require('./admin-http.cjs');
 
 // Minimal fake Response
 function res({ status = 200, location, setCookie = [], body = '' } = {}) {
@@ -701,4 +701,90 @@ test('httpApplyPostCreateActivity includes donation entry and total in Direct St
   assert.equal(captured.store.total, 150);
   assert.equal(captured.store.paymentIntentId, 'pi_don');
   assert.equal(captured.store.purchases.length, 2);
+});
+
+test('requestLoginAsBidderToken uses Laravel Manage Bidders route and caches mode across bidders', async () => {
+  const calls = [];
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', csrf: opts.headers?.['X-CSRF-TOKEN'] || '' });
+    if (url.endsWith('/app/public/admin/qaev/manage-bidders')) {
+      return res({ status: 200, body: '<meta name="csrf-token" content="LARAVEL_TOK_1">' });
+    }
+    const m = url.match(/\/app\/public\/admin\/qaev\/manage-bidders\/bidders\/(\d+)\/login-as-bidder$/);
+    if (m) {
+      assert.equal(opts.headers['X-CSRF-TOKEN'], 'LARAVEL_TOK_1');
+      return res({
+        status: 200,
+        body: JSON.stringify({ url: 'https://cbodev2.com/app/public/bidapp/qaev/login-as-bidder', token: `lar_${m[1]}` }),
+      });
+    }
+    return res({ status: 404 });
+  });
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbodev2.com', adminEmail: 'a', adminPassword: 'p',
+    organizationId: '2716', allowlist: new Set(['cbodev2.com']),
+  });
+  const first = await requestLoginAsBidderToken(session, 'https://cbodev2.com', 'qaev', 101);
+  const second = await requestLoginAsBidderToken(session, 'https://cbodev2.com', 'qaev', 102);
+
+  assert.equal(first.token, 'lar_101');
+  assert.equal(second.token, 'lar_102');
+  assert.equal(session.loginAsBidderMode, 'laravel');
+  assert.equal(calls.filter((c) => c.url.endsWith('/ajax/admin/manage-bidders.php')).length, 0);
+  assert.equal(calls.filter((c) => c.url.endsWith('/app/public/admin/qaev/manage-bidders')).length, 1);
+});
+
+test('requestLoginAsBidderToken falls back to legacy manage-bidders.php on 404 and caches legacy mode', async () => {
+  const calls = [];
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET' });
+    if (url.endsWith('/ajax/admin/manage-bidders.php')) {
+      const m = String(opts.body).match(/bidderId=(\d+)/);
+      return res({ status: 200, body: JSON.stringify({ success: true, token: `leg_${m[1]}` }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbotriage.bid', adminEmail: 'a', adminPassword: 'p',
+    organizationId: '2518', allowlist: new Set(['cbotriage.bid']),
+  });
+  const first = await requestLoginAsBidderToken(session, 'https://cbotriage.bid', 'qaev', 201);
+  const second = await requestLoginAsBidderToken(session, 'https://cbotriage.bid', 'qaev', 202);
+
+  assert.equal(first.token, 'leg_201');
+  assert.equal(second.token, 'leg_202');
+  assert.equal(session.loginAsBidderMode, 'legacy');
+  assert.equal(calls.filter((c) => c.url.includes('/app/public/admin/qaev/manage-bidders')).length, 1);
+  assert.equal(calls.filter((c) => c.url.endsWith('/ajax/admin/manage-bidders.php')).length, 2);
+});
+
+test('requestLoginAsBidderToken refreshes stale Laravel CSRF token once on HTTP 419', async () => {
+  let postAttempts = 0;
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/app/public/admin/qaev/manage-bidders')) {
+      return res({ status: 200, body: '<meta name="csrf-token" content="FRESH_CSRF">' });
+    }
+    if (url.endsWith('/app/public/admin/qaev/manage-bidders/bidders/301/login-as-bidder')) {
+      postAttempts += 1;
+      if (opts.headers['X-CSRF-TOKEN'] === 'STALE_CSRF') {
+        return res({ status: 419, body: JSON.stringify({ message: 'CSRF token mismatch.' }) });
+      }
+      assert.equal(opts.headers['X-CSRF-TOKEN'], 'FRESH_CSRF');
+      return res({ status: 200, body: JSON.stringify({ url: 'https://cbodev2.com/app/public/bidapp/qaev/login-as-bidder', token: 'tok_301' }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbodev2.com', adminEmail: 'a', adminPassword: 'p',
+    organizationId: '2716', allowlist: new Set(['cbodev2.com']),
+  });
+  session.laravelCsrf = 'STALE_CSRF';
+  const out = await requestLoginAsBidderToken(session, 'https://cbodev2.com', 'qaev', 301);
+
+  assert.equal(out.token, 'tok_301');
+  assert.equal(postAttempts, 2);
+  assert.equal(session.laravelCsrf, 'FRESH_CSRF');
 });

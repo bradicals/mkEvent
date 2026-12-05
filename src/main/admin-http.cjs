@@ -1293,18 +1293,116 @@ function randomIntInclusive(min, max) {
   return Math.floor(Math.random() * (high - low + 1)) + low;
 }
 
+async function ensureManageBiddersLaravelCsrf(adminSession, base, eventSlug, { forceRefresh = false } = {}) {
+  if (!forceRefresh && adminSession.laravelCsrf) return adminSession.laravelCsrf;
+  if (!forceRefresh && adminSession._manageBiddersCsrfPromise) {
+    return adminSession._manageBiddersCsrfPromise;
+  }
+  const url = `${base}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders`;
+  const promise = (async () => {
+    const resp = await adminSession.request('GET', url);
+    if (resp.status === 404 || resp.status === 405 || /not_found\.php/i.test(resp.url || '')) {
+      adminSession.loginAsBidderMode = 'legacy';
+      return '';
+    }
+    const csrf = scrapeCsrfMeta(resp.body)
+      || (adminSession.jar?.get('XSRF-TOKEN') ? decodeURIComponent(adminSession.jar.get('XSRF-TOKEN')) : '');
+    if (csrf) adminSession.laravelCsrf = csrf;
+    return csrf;
+  })().finally(() => {
+    if (adminSession._manageBiddersCsrfPromise === promise) {
+      adminSession._manageBiddersCsrfPromise = null;
+    }
+  });
+  adminSession._manageBiddersCsrfPromise = promise;
+  return promise;
+}
+
+async function requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId) {
+  const tryLaravel = async () => {
+    let csrf = await ensureManageBiddersLaravelCsrf(adminSession, base, eventSlug);
+    if (adminSession.loginAsBidderMode === 'legacy') {
+      return { unsupported: true, status: 404 };
+    }
+    const url = `${base}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders/bidders/${encodeURIComponent(bidderId)}/login-as-bidder`;
+    const postOnce = (token) => adminSession.request('POST', url, {
+      json: {},
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        Accept: 'application/json',
+        ...(token ? { 'X-CSRF-TOKEN': token } : {}),
+      },
+    });
+    let resp = await postOnce(csrf);
+    if (resp.status === 419) {
+      adminSession.laravelCsrf = '';
+      csrf = await ensureManageBiddersLaravelCsrf(adminSession, base, eventSlug, { forceRefresh: true });
+      if (adminSession.loginAsBidderMode === 'legacy') {
+        return { unsupported: true, status: 404 };
+      }
+      resp = await postOnce(csrf);
+    }
+    if (resp.status === 404 || resp.status === 405 || /not_found\.php/i.test(resp.url || '')) {
+      return { unsupported: true, status: resp.status };
+    }
+    const data = parseJsonSafe(resp.body);
+    if (resp.status >= 400 || data?.success === false || !data?.token) {
+      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId} via Laravel route: HTTP ${resp.status}`) };
+    }
+    adminSession.loginAsBidderMode = 'laravel';
+    return { token: String(data.token), url: data.url || null };
+  };
+
+  const tryLegacy = async () => {
+    const resp = await adminSession.request('POST', `${base}/ajax/admin/manage-bidders.php`, {
+      form: { action: 'log_in_as_bidder', bidderId: String(bidderId) },
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (resp.status === 404 || resp.status === 405 || /not_found\.php/i.test(resp.url || '')) {
+      return { unsupported: true, status: resp.status };
+    }
+    const data = parseJsonSafe(resp.body);
+    if (resp.status >= 400 || data?.success === false || !data?.token) {
+      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: HTTP ${resp.status}`) };
+    }
+    adminSession.loginAsBidderMode = 'legacy';
+    return { token: String(data.token), url: data.url || null };
+  };
+
+  const mode = adminSession.loginAsBidderMode || null;
+  if (mode === 'legacy') {
+    const res = await tryLegacy();
+    if (!res.unsupported) {
+      if (res.error) throw res.error;
+      return res;
+    }
+    adminSession.loginAsBidderMode = null;
+    const fallback = await tryLaravel();
+    if (fallback.error) throw fallback.error;
+    if (fallback.unsupported) {
+      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: legacy HTTP ${res.status}, Laravel HTTP ${fallback.status}`);
+    }
+    return fallback;
+  }
+
+  const primary = await tryLaravel();
+  if (!primary.unsupported) {
+    if (primary.error) throw primary.error;
+    return primary;
+  }
+  const fallback = await tryLegacy();
+  if (fallback.error) throw fallback.error;
+  if (fallback.unsupported) {
+    throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: Laravel HTTP ${primary.status}, legacy HTTP ${fallback.status}`);
+  }
+  return fallback;
+}
+
 function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug, allowlist }) {
   const cache = new Map();
 
   const authenticate = async (bidderId) => {
-    const tokenResp = await adminSession.request('POST', `${base}/ajax/admin/manage-bidders.php`, {
-      form: { action: 'log_in_as_bidder', bidderId: String(bidderId) },
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    });
-    const tokenData = parseJsonSafe(tokenResp.body);
-    if (tokenResp.status >= 400 || !tokenData?.success || !tokenData?.token) {
-      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: HTTP ${tokenResp.status}`);
-    }
+    const tokenData = await requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId);
 
     const bidderRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
     await bidderRequester.request('POST', `${base}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
@@ -1889,6 +1987,7 @@ module.exports = {
   httpApplyTicketPages,
   httpApplyPostItemConfig,
   httpApplyPostCreateActivity,
+  requestLoginAsBidderToken,
   stripePublishableKeyCache,
   scrapeCsrfMeta,
   scrapeTicketFormId,

@@ -1865,25 +1865,119 @@ function chooseBidderForAuctionItem(activeBidders, itemId, itemBidderHistory, la
   return pickRandom(candidates);
 }
 
+const loginAsBidderRouteModeByHost = new Map();
+const manageBiddersCsrfByHost = new Map();
+
+function scrapeCsrfMetaFromHtml(html) {
+  const text = String(html || '');
+  const m = text.match(/<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i)
+    || text.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']csrf-token["']/i);
+  return m ? m[1] : '';
+}
+
+async function fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug, { forceRefresh = false } = {}) {
+  const hostKey = `${baseUrl}|${eventSlug}`;
+  if (!forceRefresh && manageBiddersCsrfByHost.has(hostKey)) {
+    return manageBiddersCsrfByHost.get(hostKey);
+  }
+  const resp = await adminPage.request.get(`${baseUrl}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders`);
+  if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
+    loginAsBidderRouteModeByHost.set(baseUrl, 'legacy');
+    return '';
+  }
+  const html = await resp.text();
+  const csrf = scrapeCsrfMetaFromHtml(html);
+  if (csrf) manageBiddersCsrfByHost.set(hostKey, csrf);
+  return csrf;
+}
+
+async function requestPlaywrightLoginAsBidderToken(adminPage, baseUrl, eventSlug, bidderId) {
+  const tryLaravel = async () => {
+    let csrf = await fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug);
+    if (loginAsBidderRouteModeByHost.get(baseUrl) === 'legacy') {
+      return { unsupported: true, status: 404 };
+    }
+    const url = `${baseUrl}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders/bidders/${encodeURIComponent(bidderId)}/login-as-bidder`;
+    const postOnce = (token) => adminPage.request.post(url, {
+      data: {},
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        Accept: 'application/json',
+        ...(token ? { 'X-CSRF-TOKEN': token } : {}),
+      },
+    });
+    let resp = await postOnce(csrf);
+    if (resp.status() === 419) {
+      manageBiddersCsrfByHost.delete(`${baseUrl}|${eventSlug}`);
+      csrf = await fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug, { forceRefresh: true });
+      if (loginAsBidderRouteModeByHost.get(baseUrl) === 'legacy') {
+        return { unsupported: true, status: 404 };
+      }
+      resp = await postOnce(csrf);
+    }
+    if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
+      return { unsupported: true, status: resp.status() };
+    }
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok() || data?.success === false || !data?.token) {
+      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId} via Laravel route: ${resp.status()}`) };
+    }
+    loginAsBidderRouteModeByHost.set(baseUrl, 'laravel');
+    return { token: String(data.token), url: data.url || null };
+  };
+
+  const tryLegacy = async () => {
+    const resp = await adminPage.request.post(`${baseUrl}/ajax/admin/manage-bidders.php`, {
+      form: {
+        action: 'log_in_as_bidder',
+        bidderId: String(bidderId),
+      },
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    });
+    if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
+      return { unsupported: true, status: resp.status() };
+    }
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok() || data?.success === false || !data?.token) {
+      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: ${resp.status()}`) };
+    }
+    loginAsBidderRouteModeByHost.set(baseUrl, 'legacy');
+    return { token: String(data.token), url: data.url || null };
+  };
+
+  const mode = loginAsBidderRouteModeByHost.get(baseUrl) || null;
+  if (mode === 'legacy') {
+    const res = await tryLegacy();
+    if (!res.unsupported) {
+      if (res.error) throw res.error;
+      return res;
+    }
+    loginAsBidderRouteModeByHost.delete(baseUrl);
+    const fallback = await tryLaravel();
+    if (fallback.error) throw fallback.error;
+    if (fallback.unsupported) {
+      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: legacy ${res.status}, Laravel ${fallback.status}`);
+    }
+    return fallback;
+  }
+
+  const primary = await tryLaravel();
+  if (!primary.unsupported) {
+    if (primary.error) throw primary.error;
+    return primary;
+  }
+  const fallback = await tryLegacy();
+  if (fallback.error) throw fallback.error;
+  if (fallback.unsupported) {
+    throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: Laravel ${primary.status}, legacy ${fallback.status}`);
+  }
+  return fallback;
+}
+
 async function authenticateAsBidder(adminPage, browser, bidderId, eventSlug, baseUrl) {
-  const tokenResponse = await adminPage.request.post(`${baseUrl}/ajax/admin/manage-bidders.php`, {
-    form: {
-      action: 'log_in_as_bidder',
-      bidderId: String(bidderId),
-    },
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  });
-
-  if (!tokenResponse.ok()) {
-    throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: ${tokenResponse.status()}`);
-  }
-
-  const tokenData = await tokenResponse.json();
-  if (!tokenData?.success || !tokenData?.token) {
-    throw new Error(`Login-as-bidder token request failed for bidder ${bidderId}: ${JSON.stringify(tokenData)}`);
-  }
+  const tokenData = await requestPlaywrightLoginAsBidderToken(adminPage, baseUrl, eventSlug, bidderId);
 
   const bidderContext = await browser.newContext({ ignoreHTTPSErrors: true });
   const bidderPage = await bidderContext.newPage();
