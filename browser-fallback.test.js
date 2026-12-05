@@ -391,13 +391,14 @@ test('resolveTicketPurchasePaymentSupport reflects selected ticket page settings
   );
 });
 
-test('buildCheckoutPerson produces distinct full names across early generated guests', () => {
+test('buildCheckoutPerson produces distinct full names and SendGrid-validatable emails', () => {
   const seen = new Set();
   for (let index = 0; index < 30; index += 1) {
     const person = fallback.buildCheckoutPerson(index);
     const fullName = `${person.firstName} ${person.lastName}`;
     assert.equal(seen.has(fullName), false);
     assert.match(person.phone, /^555\d{7}$/);
+    assert.match(person.email, /^[a-z0-9]+(?:\.[a-z0-9]+)*@sink\.sendgrid\.net$/);
     seen.add(fullName);
   }
 });

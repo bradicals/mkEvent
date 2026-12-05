@@ -909,10 +909,18 @@ function buildCheckoutPersonPool(size) {
     usedNames.add(fullName);
 
     const address = faker.location.streetAddress();
+    const localPart = `${firstName}.${lastName}.${index}`
+      .replace(/[^a-zA-Z0-9.]/g, '')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^\.+|\.+$/g, '')
+      .toLowerCase();
     pool.push({
       firstName,
       lastName,
-      email: `${firstName}.${lastName}.${index}`.replace(/[^a-zA-Z0-9.]/g, '').toLowerCase() + '@example.com',
+      // Use SendGrid's official sink domain so ClickBid's SendGrid /validate-email
+      // accepts it (example.com returns isValid=false and gets cleared) while
+      // outbound test emails are safely discarded without bouncing.
+      email: `${localPart}@sink.sendgrid.net`,
       phone: faker.helpers.replaceSymbols('555#######'),
       address,
       city: faker.location.city(),
@@ -1441,6 +1449,21 @@ async function fillPurchaserDetails(page, person) {
   }
 
   await fillField('input[name="purchaser-postal-code"]', 'Postal Code *', person.postalCode, false);
+
+  // ClickBid runs async SendGrid email validation on #purchaser-email focusout,
+  // temporarily disabling the input and clearing it if SendGrid rejects the address.
+  // Wait for validation to settle before clicking Credit Card (validateCheckout()).
+  const emailInput = scope.locator('input[name="purchaser-email"]').first();
+  if (await emailInput.count()) {
+    await page.waitForFunction(() => {
+      const el = document.querySelector('section.payment input[name="purchaser-email"], #purchaser-email');
+      return !el || !el.disabled;
+    }, { timeout: 10000 }).catch(() => undefined);
+    const currentEmail = await emailInput.inputValue().catch(() => '');
+    if (!currentEmail.trim()) {
+      throw new Error(`Purchaser email "${person.email}" was cleared by ClickBid email validation.`);
+    }
+  }
 }
 
 async function selectCreditCard(page) {
