@@ -323,3 +323,166 @@ test('httpApplyPostItemConfig posts quantity tiers concurrently up to tierConcur
     ['100:1', '100:5', '101:1', '101:5', '102:1', '102:5', '103:1', '103:5'],
   );
 });
+
+const { scrapeFormValues } = require('./admin-http.cjs');
+
+test('scrapeFormValues extracts inputs, selected options, textareas, and skips disabled fields', () => {
+  const html = `<form id="auction-settings-form">
+    <input type="hidden" name="event_id" value="5702">
+    <input type="text" name="cc_fee_description" value="Card &amp; Processing">
+    <input type="text" name="locked" value="nope" disabled>
+    <select name="max_bidding"><option value="0" selected>No</option><option value="1">Yes</option></select>
+    <select name="show_register"><option value="0">No</option><option value="1">Yes</option></select>
+    <textarea name="receipt_footer">Thanks &quot;friends&quot;</textarea>
+  </form>`;
+  const scraped = scrapeFormValues(html, 'auction-settings-form');
+  assert.equal(scraped.found, true);
+  assert.equal(scraped.values.event_id, '5702');
+  assert.equal(scraped.values.cc_fee_description, 'Card & Processing');
+  assert.equal(scraped.values.max_bidding, '0');
+  assert.equal(scraped.values.show_register, '0');
+  assert.equal(scraped.values.receipt_footer, 'Thanks "friends"');
+  assert.equal('locked' in scraped.values, false);
+  assert.equal(scraped.disabled.has('locked'), true);
+});
+
+test('httpCreateEvent applies auction settings over HTTP in one post_user_config call', async () => {
+  const calls = [];
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body, headers: opts.headers || {} });
+    if (url.endsWith('/ajax/admin/organization/events.php')) {
+      return res({ status: 200, body: JSON.stringify({ success: true, id: '7001', slug: 'qa-set' }) });
+    }
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/ajax/v3/stripe_onboarding.php')) {
+      if (String(opts.body).includes('check_existing_account')) {
+        return res({ status: 200, body: JSON.stringify({ success: true, alreadyExists: true }) });
+      }
+      return res({ status: 200, body: JSON.stringify({ success: true, message: 'Account updated' }) });
+    }
+    if (url.includes('/admin/auction_settings.php')) {
+      return res({
+        status: 200,
+        setCookie: ['XSRF-TOKEN=xsrf-tok; Path=/'],
+        body: `<meta name="csrf-token" content="CSRF1"><form id="auction-settings-form">
+          <input type="hidden" name="event_id" value="7001">
+          <select name="max_bidding"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <select name="show_register"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <select name="enable_ttr"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <select name="require_address"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <select name="require_cc"><option value="1" selected>Yes</option><option value="0">No</option></select>
+          <select name="cc_fee_optout"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <input name="mobile_checkin_start" value="2030-01-01">
+          <input name="start_bidder_number" value="">
+          <input name="cc_fees" value="0">
+          <input name="cc_fee_description" value="">
+          <select name="enable-crypto"><option value="0" selected>No</option><option value="1">Yes</option></select>
+          <select name="enable-link"><option value="0" selected>No</option><option value="1">Yes</option></select>
+        </form>`,
+      });
+    }
+    if (url.endsWith('/ajax/v3/post_user_config.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001', reason: 'Success' }) });
+    if (url.endsWith('/ajax/admin/landing-page-settings.php')) return res({ status: 200, body: JSON.stringify({ success: true }) });
+    if (url.endsWith('/ajax/admin/auction-settings.php')) return res({ status: 200, body: JSON.stringify({ success: true }) });
+    if (url.endsWith('/app/public/admin/qa-set/custom-payment-types')) return res({ status: 200, body: JSON.stringify({ success: true, custom_payment_type: { id: 9, name: 'Venmo' } }) });
+    return res({ status: 404 });
+  });
+
+  const out = await httpCreateEvent({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    event: { slug: 'qa-set', name: 'QA Set', startDate: '2030-01-01', endDate: '2030-01-02' },
+    auctionSettings: {
+      enabled: true,
+      useExistingMerchantAccount: true,
+      maxBidding: true,
+      allowBidderRegistration: true,
+      enableTextToRegister: false,
+      requireAddress: false,
+      requireCreditCard: false,
+      allowAdminFeeOptOut: false,
+      resetMobileCheckin: true,
+      startingBidderNumber: '100',
+      adminFeePercent: '3.5',
+      adminFeeDescription: 'Processing',
+      enableCrypto: true,
+      enableLink: false,
+      customPaymentTypes: ['Venmo'],
+    },
+  }, { fetchImpl, allowlist: new Set(['cbotriage.bid']) });
+
+  assert.equal(out.eventId, '7001');
+  const configPosts = calls.filter((c) => c.url.endsWith('/ajax/v3/post_user_config.php'));
+  assert.equal(configPosts.length, 1);
+  assert.match(configPosts[0].body, /max_bidding=1/);
+  assert.match(configPosts[0].body, /show_register=1/);
+  assert.match(configPosts[0].body, /require_cc=0/);
+  assert.match(configPosts[0].body, /start_bidder_number=100/);
+  assert.match(configPosts[0].body, /mobile_checkin_start=(?:&|$)/);
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/auction-settings.php') && String(c.body).includes('field=enable_crypto') && String(c.body).includes('value=1')));
+  assert.ok(calls.some((c) => c.url.endsWith('/app/public/admin/qa-set/custom-payment-types') && c.headers['X-CSRF-TOKEN'] === 'CSRF1'));
+  assert.equal(out.auctionSettings.warnings.length, 0);
+  assert.ok(out.auctionSettings.applied.length >= 8);
+});
+
+test('httpCreateEvent creates ticket pages, settings, records, custom questions, and selections over HTTP', async () => {
+  const calls = [];
+  let pageSeq = 0;
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body });
+    if (url.endsWith('/ajax/admin/organization/events.php')) {
+      return res({ status: 200, body: JSON.stringify({ success: true, id: '7002', slug: 'qa-tix' }) });
+    }
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.endsWith('/admin/data/post_manage_tickets.php')) {
+      pageSeq += 1;
+      const autoName = pageSeq === 1 ? 'tix' : `tix_${pageSeq}`;
+      return res({ status: 302, location: `/admin/modify_tickets.php?form_name=${autoName}` });
+    }
+    if (url.includes('/admin/modify_tickets.php')) return res({ status: 200, body: '<html>modify</html>' });
+    if (url.includes('/admin/ticket_form.php')) {
+      return res({
+        status: 200,
+        body: `<form><input id="ticket-form-id" type="hidden" name="id" value="3152"><input name="event_id" value="7002"><input name="form_name" value="tix"><input name="form_title" value="Old"><select name="no_link"><option value="0" selected>0</option></select><select name="credit_card"><option value="1" selected>1</option></select><select name="send_invoice"><option value="0" selected>0</option></select><select name="cash"><option value="0" selected>0</option></select><select name="check_book"><option value="0" selected>0</option></select><select name="show_qr_code"><option value="0" selected>0</option></select></form>`,
+      });
+    }
+    if (url.endsWith('/ajax/post_ticket_form.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    if (url.endsWith('/ajax/v3/post_ticket_form.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    if (url.endsWith('/ajax/post_individual_ticket.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001', ticket: [{ id: 901 }] }) });
+    if (url.endsWith('/ajax/post_sponsor_ticket.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001', ticket: [{ id: 902 }] }) });
+    if (url.endsWith('/ajax/post_underwriting_ticket.php')) return res({ status: 200, body: JSON.stringify({ resultCode: '001', ticket: [{ id: 903 }] }) });
+    if (url.endsWith('/ajax/admin/custom-questions.php')) return res({ status: 200, body: JSON.stringify({ success: true, id: 44 }) });
+    if (url.endsWith('/ajax/admin/modify-tickets.php')) return res({ status: 200, body: JSON.stringify({ success: true, selection: { id: 55 } }) });
+    return res({ status: 404 });
+  });
+
+  const out = await httpCreateEvent({
+    baseUrl: 'https://cbotriage.bid', organizationId: '2518', adminEmail: 'a', adminPassword: 'p',
+    event: { slug: 'qa-tix', name: 'QA Tix', startDate: '2030-01-01', endDate: '2030-01-02' },
+    ticketPages: {
+      enabled: true,
+      pages: [{
+        formName: 'gala',
+        displayName: 'Gala Tickets',
+        settings: { allowGuestUpdates: true, creditCard: true, sendInvoice: true, cash: true, check: true, showQrCode: true },
+        individualTickets: [{
+          name: 'GA', price: 100, fairMarketValue: 0, ticketsPerPurchase: 1, availability: 50, visible: true,
+          customQuestions: [{ question: 'Diet', type: 'dropdown', showOn: 'guest', answers: ['Veg', 'Fish'] }],
+        }],
+        sponsors: [{ title: 'Gold', price: 1000, fairMarketValue: 0, ticketsPerPurchase: 8, availability: 5, visible: true, customQuestions: [] }],
+        underwriting: [{ title: 'Bar', price: 500, fairMarketValue: 0, availability: 2, visible: true, customQuestions: [] }],
+        selections: [{ name: 'Chicken', showOnType: 'individual-ticket', showOnIndex: 0 }],
+      }],
+    },
+  }, { fetchImpl, allowlist: new Set(['cbotriage.bid']) });
+
+  assert.equal(out.eventId, '7002');
+  assert.equal(out.publicUrl, 'https://qa-tix.cbotriage.bid/gala');
+  assert.equal(out.ticketPages.warnings.length, 0);
+  assert.equal(calls.filter((c) => c.url.endsWith('/ajax/v3/post_ticket_form.php')).length, 1);
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/post_ticket_form.php') && String(c.body).includes('form_name=gala')));
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/post_individual_ticket.php') && String(c.body).includes('name=GA')));
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/post_sponsor_ticket.php') && String(c.body).includes('title=Gold')));
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/post_underwriting_ticket.php') && String(c.body).includes('title=Bar')));
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/custom-questions.php') && String(c.body).includes('answer=Veg')));
+  assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/modify-tickets.php') && String(c.body).includes('selectable_id=901')));
+});

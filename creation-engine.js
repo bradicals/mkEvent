@@ -363,16 +363,34 @@
   }
 
   async function tryHttpCreate(config, recipe, progress) {
-    if (recipe.auctionSettings?.enabled || recipe.ticketPages?.enabled) return null; // browser bundles those
     if (!config.api.adminEmail || !config.api.adminPassword) return null;
     progress.info('event', 'Trying HTTP admin create (no browser)…');
     const r = await MODEL.httpCreateEvent(config.api.proxyUrl, {
       baseUrl: recipe.environment.baseUrl, organizationId: recipe.environment.organizationId,
       adminEmail: config.api.adminEmail, adminPassword: config.api.adminPassword,
       event: { slug: recipe.event.slug, name: recipe.event.name, startDate: recipe.event.startDate, endDate: recipe.event.endDate, onCallDate: recipe.event.onCallDate || recipe.event.endDate || recipe.event.startDate, timezone: recipe.event.timezone, contactFirstName: recipe.event.contactFirstName, contactLastName: recipe.event.contactLastName, contactEmail: recipe.event.contactEmail, contactPhone: digitsOnly(recipe.event.contactPhone) },
+      auctionSettings: recipe.auctionSettings,
+      ticketPages: recipe.ticketPages,
     });
+    if (r.auctionSettings) {
+      const appliedCount = r.auctionSettings.applied?.length || 0;
+      const skippedCount = r.auctionSettings.skipped?.length || 0;
+      const warningCount = r.auctionSettings.warnings?.length || 0;
+      progress.info('settings', `HTTP admin auction settings: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
+    }
+    if (r.ticketPages) {
+      const appliedCount = r.ticketPages.applied?.length || 0;
+      const skippedCount = r.ticketPages.skipped?.length || 0;
+      const warningCount = r.ticketPages.warnings?.length || 0;
+      progress.info('ticket-pages', `HTTP admin ticket pages: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
+    }
     progress.ok('event', `HTTP admin created event.id=${r.eventId}, keyword=${recipe.event.slug}`);
-    return { created: r, id: r.eventId, adminUrl: r.adminUrl, publicUrl: MODEL.buildPublicEventUrl(recipe.environment.baseUrl, recipe.event.slug) };
+    return {
+      created: r,
+      id: r.eventId,
+      adminUrl: r.adminUrl,
+      publicUrl: r.publicUrl || MODEL.buildPublicEventUrl(recipe.environment.baseUrl, recipe.event.slug),
+    };
   }
 
   function extractCreatedResourceId(response) {

@@ -67,7 +67,8 @@ test.beforeEach(() => {
       organizationId: '2159',
     },
   }, null);
-  // ponytail: default stub so no test hits the real proxy for post-item config
+  // ponytail: default stubs so no test hits the real local proxy
+  model.httpCreateEvent = async () => { throw new Error('http create stubbed off'); };
   model.httpApplyPostItemConfig = async () => ({ ok: true, postItemConfig: { applied: [], skipped: [], warnings: [] } });
 });
 
@@ -1045,4 +1046,42 @@ test('createEvent runs bulk bidders and bulk items concurrently', async () => {
   assert.equal(overlapObserved, true, 'bidders and items bulk POSTs should be in flight together');
   assert.equal(result.verification.bidders.created, 1);
   assert.equal(result.verification.items.created, 1);
+});
+
+test('createEvent uses HTTP admin create even when auctionSettings and ticketPages are enabled', async () => {
+  let capturedPayload = null;
+  let browserFallbackCalled = false;
+  model.httpCreateEvent = async (_proxyUrl, payload) => {
+    capturedPayload = payload;
+    return {
+      ok: true,
+      eventId: '7010',
+      eventSlug: payload.event.slug,
+      adminUrl: `https://cbodev2.com/events/${payload.event.slug}`,
+      publicUrl: `https://${payload.event.slug}.cbodev2.com/gala`,
+      auctionSettings: { applied: [{ selector: '#onchange-max_bidding' }], skipped: [], warnings: [] },
+      ticketPages: { applied: [{ section: 'ticketPageForm' }], skipped: [], warnings: [] },
+    };
+  };
+  model.browserFallbackCreateEvent = async () => { browserFallbackCalled = true; return {}; };
+
+  const config = {
+    api: { env: 'dev2', organizationId: '2716', orgToken: 'tok', proxyUrl: 'http://localhost:9999/proxy', adminEmail: 'a@b.c', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'HTTP Full', slug: 'httpfull', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    auctionSettings: { enabled: true, maxBidding: true },
+    ticketPages: { enabled: true, pages: [{ ...model.DEFAULT_CONFIG.ticketPages.pages[0], formName: 'gala' }] },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+  };
+  const recipe = model.buildRecipe(config);
+  const { logs, callbacks } = capturingProgress();
+  const result = await engine.createEvent(config, recipe, callbacks);
+
+  assert.equal(browserFallbackCalled, false);
+  assert.equal(result.eventId, '7010');
+  assert.equal(result.publicUrl, 'https://httpfull.cbodev2.com/gala');
+  assert.equal(capturedPayload.auctionSettings.enabled, true);
+  assert.equal(capturedPayload.ticketPages.enabled, true);
+  assert.ok(logs.some((l) => l.tag === 'settings' && l.msg.includes('HTTP admin auction settings: 1 applied')));
+  assert.ok(logs.some((l) => l.tag === 'ticket-pages' && l.msg.includes('HTTP admin ticket pages: 1 applied')));
 });

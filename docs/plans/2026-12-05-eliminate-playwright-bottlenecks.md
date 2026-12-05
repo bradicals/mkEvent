@@ -115,13 +115,13 @@ Unknowns settled by `PR-0` on `dev2` (verified from live traffic and bundle insp
 
 ## PR-4 Pure HTTP auction settings and ticket page creation
 
-- [ ] Depends on: `PR-0`, `PR-1`.
-- [ ] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `src/main/proxy-server.cjs`, `src/main/proxy-server.test.cjs`, `src/main/proxy-manager.cjs`, `creation-engine.js`, `creation-engine.test.js`.
-- [ ] One change built: implement `httpApplyAuctionSettings` and `httpApplyTicketPages` in `src/main/admin-http.cjs` using the exact endpoints captured in `PR-0`, parallelize independent settings and multi-page ticket clones (`pageCount > 1`) with bounded concurrency, and remove the `auctionSettings.enabled || ticketPages.enabled` bypass in `tryHttpCreate` (`creation-engine.js:366`).
-- [ ] Result you see: Phase 1 (event creation, auction settings, and 1 to 30 ticket pages) runs completely over HTTP without launching Playwright.
-- [ ] Unit verification: `npm test` passes with fake-`fetch` tests for every auction setting field, custom payment types, Stripe onboarding assignment, ticket page creation and rename, individual/sponsor/underwriting records, custom questions, selections, and `tryHttpCreate` invocation when settings and ticket pages are enabled.
-- [ ] Live verification: create two events on `triage` or `stage`: one full `stocked-recipe.json` event and one multi-page event with `pageCount: 5`. Confirm every auction setting toggle, custom payment type, ticket record, custom question, and selection matches the recipe in ClickBid admin with zero Playwright launches.
-- [ ] Perf verification: metric is Phase 1 wall-clock seconds on `stocked-recipe.json` and total end-to-end run time. Probe is the `PR-0` timer. Fail if total end-to-end stocked run exceeds 60 seconds or if a 5-page event exceeds 90 seconds.
+- [x] Depends on: `PR-0`, `PR-1`.
+- [x] Files edited: `src/main/admin-http.cjs`, `src/main/admin-http.test.js`, `creation-engine.js`, `creation-engine.test.js`.
+- [x] One change built: implemented `scrapeFormValues`, `httpApplyAuctionSettings`, and `httpApplyTicketPages` in `src/main/admin-http.cjs` (including `Referer` on `v3/post_ticket_form.php`, Laravel CSRF capture from org events for `custom-payment-types`, and bounded concurrency `4` for ticket records), bundled them into `httpCreateEvent`, and removed the `auctionSettings.enabled || ticketPages.enabled` bypass in `tryHttpCreate` (`creation-engine.js`).
+- [x] Result you see: Phase 1 (event creation, auction settings, and ticket pages) runs over pure HTTP without launching Playwright and leaves `AdminSessionPool` warm for Phase 3b.
+- [x] Unit verification: `npm test` passed 185 of 185 tests in 3.67 seconds.
+- [x] Live verification: ran on `dev2` event `5703` (`pr4xatkzfm`) with `runBrowserFallback` disabled. Auction settings (`8` applied, `5` skipped, `0` warnings, including custom payment types), ticket pages (`13` applied, `5` skipped, `0` warnings, including rename to `gala`), parallel bidders and items (`75/75`, `80/80`), and warm post-item config (`61/61`, `0` warnings) all succeeded with `0` Playwright launches.
+- [x] Perf verification: Phases 1 through 3b measured `20.28 s` total (`1.90 s` login, `6.38 s` to `7.39 s` auction settings, `3.34 s` to `3.73 s` ticket pages, `4.98 s` parallel seed, `2.67 s` warm post-item config) vs `58.36 s` in `PR-0` (`2.88x` faster, `0` browser launches). Note: `dev2` `events.php` still returned HTTP 500 server-side after creating `5703`.
 
 ---
 

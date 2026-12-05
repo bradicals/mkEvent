@@ -3,13 +3,18 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { buildTicketPageItemAttachmentPlans } = require('../../browser-fallback.cjs');
+const {
+  buildTicketPageItemAttachmentPlans,
+  buildTicketPagePlans,
+  resolveSelectionSelectable,
+} = require('../../browser-fallback.cjs');
 
 // ponytail: per-request ceiling so a stalled admin fetch can't hang event creation
 // indefinitely; raise if a real admin call legitimately runs longer.
 const ADMIN_REQUEST_TIMEOUT_MS = 30000;
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const QUANTITY_TIER_CONCURRENCY = 4;
+const TICKET_RECORD_CONCURRENCY = 4;
 
 function createJar() {
   const jar = new Map();
@@ -24,6 +29,7 @@ function createJar() {
         if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
       }
     },
+    get(name) { return jar.get(String(name || '').trim()) || ''; },
     set(name, value) {
       if (name) jar.set(String(name).trim(), String(value ?? '').trim());
     },
@@ -101,16 +107,21 @@ function scrapeOrgForm(html) {
 function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = createJar() }) {
   const base = String(baseUrl).replace(/\/$/, '');
 
-  const raw = async (url, { method = 'GET', form, headers = {} } = {}) => {
+  const raw = async (url, { method = 'GET', form, json, headers = {} } = {}) => {
     assertAllowed(url, allowlist);
+    const reqHeaders = {
+      ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+      ...(json !== undefined ? { 'Content-Type': 'application/json', Accept: 'application/json' } : {}),
+      ...headers,
+      Cookie: jar.header(),
+    };
+    const body = json !== undefined
+      ? JSON.stringify(json)
+      : (form ? (form instanceof URLSearchParams ? form.toString() : new URLSearchParams(form).toString()) : undefined);
     const resp = await fetchImpl(url, {
       method,
-      headers: {
-        ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-        ...headers,
-        Cookie: jar.header(),
-      },
-      body: form ? (form instanceof URLSearchParams ? form.toString() : new URLSearchParams(form).toString()) : undefined,
+      headers: reqHeaders,
+      body,
       redirect: 'manual',
       signal: AbortSignal.timeout(ADMIN_REQUEST_TIMEOUT_MS),
     });
@@ -204,6 +215,8 @@ async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPasswor
     throw new Error(`Admin login failed: landed on ${afterLogin.url}`);
   }
 
+  let laravelCsrf = scrapeCsrfMeta(afterLogin.body);
+
   // 3. Org selection if required
   if (/select-organization/i.test(afterLogin.url)) {
     const of = scrapeOrgForm(afterLogin.body);
@@ -213,9 +226,10 @@ async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPasswor
     if (/select-organization/i.test(afterOrg.url)) {
       throw new Error(`Organization selection failed for org ${organizationId} (still on select-organization)`);
     }
+    laravelCsrf = scrapeCsrfMeta(afterOrg.body) || laravelCsrf;
   }
 
-  return { jar, request, base };
+  return { jar, request, base, organizationId: String(organizationId || ''), laravelCsrf };
 }
 
 function createSessionPool({ ttlMs = SESSION_TTL_MS, sessionDir = null } = {}) {
@@ -308,6 +322,616 @@ function parseEventResult(body) {
   return { json, id: id ? String(id) : null };
 }
 
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function getAttr(tag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = String(tag || '').match(re);
+  if (!m) return null;
+  return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '');
+}
+
+function hasBoolAttr(tag, attrName) {
+  return new RegExp(`\\b${attrName}(?:\\s*=|\\s|>|\\/)`, 'i').test(String(tag || ''));
+}
+
+function scrapeFormValues(html, formMatcher) {
+  const forms = String(html || '').match(/<form[\s\S]*?<\/form>/gi) || [];
+  let form = '';
+  if (typeof formMatcher === 'string' && formMatcher) {
+    const idRe = new RegExp(`id=["']${formMatcher.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`, 'i');
+    form = forms.find((f) => idRe.test(f)) || '';
+  } else if (formMatcher instanceof RegExp) {
+    form = forms.find((f) => formMatcher.test(f)) || '';
+  }
+  if (!form) form = forms[0] || '';
+
+  const values = {};
+  const disabled = new Set();
+
+  for (const tag of form.match(/<input\b[^>]*>/gi) || []) {
+    const name = getAttr(tag, 'name');
+    if (!name) continue;
+    const type = (getAttr(tag, 'type') || 'text').toLowerCase();
+    if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') continue;
+    if (hasBoolAttr(tag, 'disabled')) { disabled.add(name); continue; }
+    if (type === 'checkbox' || type === 'radio') {
+      if (hasBoolAttr(tag, 'checked')) values[name] = getAttr(tag, 'value') ?? 'on';
+      continue;
+    }
+    values[name] = getAttr(tag, 'value') ?? '';
+  }
+
+  for (const match of form.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select>/gi)) {
+    const openTag = match[1] || '';
+    const inner = match[2] || '';
+    const name = getAttr(openTag, 'name');
+    if (!name) continue;
+    if (hasBoolAttr(openTag, 'disabled')) { disabled.add(name); continue; }
+    const options = [...inner.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi)];
+    const selected = options.find((o) => hasBoolAttr(o[1], 'selected')) || options[0];
+    if (selected) {
+      const val = getAttr(selected[1], 'value');
+      values[name] = val !== null ? val : decodeHtmlEntities(selected[2].trim());
+    } else {
+      values[name] = '';
+    }
+  }
+
+  for (const match of form.matchAll(/<textarea\b([^>]*)>([\s\S]*?)<\/textarea>/gi)) {
+    const openTag = match[1] || '';
+    const inner = match[2] || '';
+    const name = getAttr(openTag, 'name');
+    if (!name) continue;
+    if (hasBoolAttr(openTag, 'disabled')) { disabled.add(name); continue; }
+    values[name] = decodeHtmlEntities(inner);
+  }
+
+  return { values, disabled, found: Boolean(form) };
+}
+
+function parseJsonSafe(body) {
+  if (body && typeof body === 'object') return body;
+  try { return JSON.parse(String(body || '')); } catch (_) { return { success: false, message: String(body || '') }; }
+}
+
+function ticketPagePublicUrl(baseUrl, eventSlug, formName) {
+  const slug = String(eventSlug || '').trim();
+  if (!slug || !baseUrl) return '';
+  try {
+    const parsed = new URL(String(baseUrl).replace(/\/$/, ''));
+    parsed.hostname = `${slug}.${parsed.hostname}`;
+    parsed.pathname = formName && formName !== 'tix' ? `/${String(formName).replace(/^\/+/, '')}` : '/';
+    parsed.search = '';
+    parsed.hash = '';
+    return String(parsed).replace(/\/$/, '');
+  } catch (_) {
+    return '';
+  }
+}
+
+async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
+  const requested = settings || {};
+  if (requested.enabled === false) {
+    return { applied: [], skipped: [{ section: 'auctionSettings', reason: 'disabled' }], warnings: [] };
+  }
+
+  const session = entry.session;
+  const base = session.base;
+  const applied = [];
+  const skipped = [];
+  const warnings = [];
+  const record = (r) => {
+    if (!r) return;
+    if (r.applied) applied.push(r);
+    else skipped.push(r);
+  };
+
+  await ensureActiveEvent(entry, eventId);
+
+  if (requested.useExistingMerchantAccount !== false) {
+    try {
+      const checkResp = await session.request('POST', `${base}/ajax/v3/stripe_onboarding.php`, {
+        form: { action: 'check_existing_account' },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const checkBody = parseJsonSafe(checkResp.body);
+      if (checkResp.status >= 400 || !checkBody?.success) {
+        record({ selector: '#stripe-registration', skipped: true, action: 'check_existing_account', reason: checkBody?.message || `check failed with HTTP ${checkResp.status}` });
+      } else if (!checkBody.alreadyExists) {
+        record({ selector: '#stripe-registration', skipped: true, action: 'check_existing_account', reason: 'no existing Stripe account found for this EIN' });
+      } else {
+        const assignResp = await session.request('POST', `${base}/ajax/v3/stripe_onboarding.php`, {
+          form: { action: 'assign_existing_account' },
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const assignBody = parseJsonSafe(assignResp.body);
+        if (assignResp.status >= 400 || !assignBody?.success) {
+          record({ selector: '#stripe-registration', skipped: true, action: 'assign_existing_account', reason: assignBody?.message || `assign failed with HTTP ${assignResp.status}` });
+        } else {
+          record({ selector: '#stripe-registration', applied: true, action: 'assign_existing_account', message: assignBody.message || 'Account has been updated' });
+        }
+      }
+    } catch (error) {
+      warnings.push({ setting: 'useExistingMerchantAccount', message: error.message });
+    }
+  }
+
+  const pageResp = await session.request('GET', `${base}/admin/auction_settings.php?expand=payments`);
+  if (isLoginOrOrgBounce(pageResp)) {
+    const err = new Error('Admin session expired while loading auction settings.');
+    err.sessionExpired = true;
+    throw err;
+  }
+
+  const scraped = scrapeFormValues(pageResp.body, 'auction-settings-form');
+  const form = { ...scraped.values };
+  const boolVal = (v) => (v ? '1' : '0');
+
+  const configOverrides = [
+    ['max_bidding', '#onchange-max_bidding', boolVal(requested.maxBidding)],
+    ['show_register', '#onchange-show_register', boolVal(requested.allowBidderRegistration)],
+    ['enable_ttr', '#onchange-enable_ttr', boolVal(requested.enableTextToRegister)],
+    ['require_address', '#onchange-require_address', boolVal(requested.requireAddress)],
+    ['require_cc', '#onchange-require_cc', boolVal(requested.requireCreditCard)],
+    ['cc_fee_optout', '#onchange-cc_fee_optout', boolVal(requested.allowAdminFeeOptOut)],
+  ];
+  if (requested.resetMobileCheckin !== false) {
+    configOverrides.push(['mobile_checkin_start', '.checkin_reset_btn', '']);
+  }
+  if (requested.startingBidderNumber) {
+    configOverrides.push(['start_bidder_number', '#onchange-start_bidder_number', String(requested.startingBidderNumber)]);
+  }
+  if (requested.adminFeePercent) {
+    configOverrides.push(['cc_fees', '[name="cc_fees"]', String(requested.adminFeePercent)]);
+  }
+  if (requested.adminFeeDescription) {
+    configOverrides.push(['cc_fee_description', '[name="cc_fee_description"]', String(requested.adminFeeDescription)]);
+  }
+
+  const changedFields = [];
+  let showRegisterChanged = false;
+  for (const [fieldName, selector, targetValue] of configOverrides) {
+    if (scraped.disabled.has(fieldName)) {
+      record({ selector, skipped: true, reason: 'field disabled' });
+      continue;
+    }
+    if (!(fieldName in form)) {
+      record({ selector, skipped: true, reason: 'field not present' });
+      continue;
+    }
+    if (String(form[fieldName]) === String(targetValue)) {
+      record({ selector, skipped: true, reason: targetValue === '' ? 'already blank' : 'already set', value: targetValue });
+      continue;
+    }
+    form[fieldName] = String(targetValue);
+    changedFields.push({ selector, value: String(targetValue) });
+    if (fieldName === 'show_register') showRegisterChanged = true;
+  }
+
+  if (changedFields.length > 0) {
+    try {
+      const saveResp = await session.request('POST', `${base}/ajax/v3/post_user_config.php`, {
+        form,
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `${base}/admin/auction_settings.php?expand=payments`,
+        },
+      });
+      const saveBody = parseJsonSafe(saveResp.body);
+      const ok = saveResp.status < 400 && (saveBody.resultCode === '001' || saveBody.success === true);
+      if (ok) {
+        for (const f of changedFields) record({ selector: f.selector, applied: true, value: f.value });
+      } else {
+        warnings.push({ setting: 'post_user_config', message: saveBody.reason || saveBody.message || `HTTP ${saveResp.status}` });
+      }
+    } catch (error) {
+      warnings.push({ setting: 'post_user_config', message: error.message });
+    }
+  }
+
+  if (showRegisterChanged) {
+    await session.request('POST', `${base}/ajax/admin/landing-page-settings.php`, {
+      form: { action: 'update_register', field: 'show_register', value: form.show_register },
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => undefined);
+  }
+
+  const changeSaveFields = [
+    ['enable-crypto', 'enable_crypto', '#enable-crypto', boolVal(requested.enableCrypto)],
+    ['enable-link', 'enable_link', '#enable-link', boolVal(requested.enableLink)],
+  ];
+  for (const [inputName, dataField, selector, targetValue] of changeSaveFields) {
+    if (scraped.disabled.has(inputName)) {
+      record({ selector, skipped: true, reason: 'field disabled' });
+      continue;
+    }
+    if (!(inputName in scraped.values)) {
+      record({ selector, skipped: true, reason: 'field not present' });
+      continue;
+    }
+    if (String(scraped.values[inputName]) === targetValue) {
+      record({ selector, skipped: true, reason: 'already set', value: targetValue });
+      continue;
+    }
+    try {
+      const r = await session.request('POST', `${base}/ajax/admin/auction-settings.php`, {
+        form: { action: 'save-field', field: dataField, value: targetValue },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const body = parseJsonSafe(r.body);
+      if (r.status < 400 && body.success !== false) {
+        record({ selector, applied: true, value: targetValue });
+      } else {
+        warnings.push({ selector, message: body.message || `HTTP ${r.status}` });
+      }
+    } catch (error) {
+      warnings.push({ selector, message: error.message });
+    }
+  }
+
+  if (Array.isArray(requested.customPaymentTypes) && requested.customPaymentTypes.length) {
+    let csrf = session.laravelCsrf || scrapeCsrfMeta(pageResp.body);
+    if (!csrf && session.organizationId) {
+      const orgPage = await session.request('GET', `${base}/app/public/organizations/${session.organizationId}/events`).catch(() => null);
+      csrf = scrapeCsrfMeta(orgPage?.body || '');
+      if (csrf) session.laravelCsrf = csrf;
+    }
+    const xsrfCookie = session.jar.get('XSRF-TOKEN');
+    const xsrfHeader = xsrfCookie ? decodeURIComponent(xsrfCookie) : csrf;
+    for (const name of requested.customPaymentTypes) {
+      try {
+        const r = await session.request('POST', `${base}/app/public/admin/${eventSlug}/custom-payment-types`, {
+          json: { name },
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            Origin: base,
+            Referer: `${base}/admin/auction_settings.php?expand=payments`,
+            ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}),
+            ...(xsrfHeader ? { 'X-XSRF-TOKEN': xsrfHeader } : {}),
+          },
+        });
+        const body = parseJsonSafe(r.body);
+        if (r.status < 400 && body.success) {
+          record({ setting: 'customPaymentTypes', applied: true, name, id: body.custom_payment_type?.id });
+        } else {
+          warnings.push({ setting: 'customPaymentTypes', name, message: body.message || `HTTP ${r.status}` });
+        }
+      } catch (error) {
+        warnings.push({ setting: 'customPaymentTypes', name, message: error.message });
+      }
+    }
+  }
+
+  return { applied, skipped, warnings };
+}
+
+function extractCreatedTicketId(body) {
+  const json = parseJsonSafe(body);
+  const ticket = Array.isArray(json.ticket) ? json.ticket[0] : json.ticket;
+  return ticket?.id ? String(ticket.id) : null;
+}
+
+async function httpSaveCustomQuestion(session, targetType, targetId, question) {
+  const questionText = String(question?.question || '').trim();
+  if (!questionText) return null;
+  const base = session.base;
+
+  const saveField = async (field, value, questionId = 0) => {
+    const r = await session.request('POST', `${base}/ajax/admin/custom-questions.php`, {
+      form: {
+        action: 'save-custom-question',
+        targetId: String(targetId),
+        targetType,
+        questionId: String(questionId),
+        field,
+        value: String(value),
+      },
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    const body = parseJsonSafe(r.body);
+    if (r.status >= 400 || !body?.success) {
+      throw new Error(body?.message || `Custom question save failed for ${field}`);
+    }
+    return body;
+  };
+
+  const created = await saveField('question', questionText, 0);
+  const questionId = created.id;
+  if (!questionId) throw new Error(`Custom question "${questionText}" did not return an ID.`);
+
+  const normalizedType = question?.type === 'dropdown' ? 'pick_list' : 'text';
+  const normalizedShowOn = targetType === 'underwriting-ticket'
+    ? 'ticket'
+    : (question?.showOn === 'guest' ? 'guest' : 'ticket');
+  const normalizedRequired = normalizedShowOn === 'guest' ? '0' : (question?.required ? '1' : '0');
+  const normalizedActive = question?.isActive === false ? '0' : '1';
+
+  if (normalizedType !== 'pick_list') await saveField('type', normalizedType, questionId);
+  if (normalizedShowOn !== 'ticket') await saveField('show_on', normalizedShowOn, questionId);
+  if (normalizedRequired !== '0') await saveField('is_required', normalizedRequired, questionId);
+  if (normalizedActive !== '1') await saveField('is_active', normalizedActive, questionId);
+
+  if (normalizedType === 'pick_list') {
+    for (const answer of Array.isArray(question?.answers) ? question.answers : []) {
+      const answerText = String(answer || '').trim();
+      if (!answerText) continue;
+      const r = await session.request('POST', `${base}/ajax/admin/custom-questions.php`, {
+        form: { action: 'save-pick-list-option', questionId: String(questionId), id: '0', answer: answerText },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const body = parseJsonSafe(r.body);
+      if (r.status >= 400 || !body?.success) {
+        throw new Error(body?.message || `Pick-list option save failed for "${answerText}"`);
+      }
+    }
+  }
+
+  return { id: questionId, question: questionText, type: normalizedType, showOn: normalizedShowOn };
+}
+
+async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { recordConcurrency = TICKET_RECORD_CONCURRENCY } = {}) {
+  const normalized = ticketPages || {};
+  if (normalized.enabled === false) {
+    return { applied: [], skipped: [{ section: 'ticketPages', reason: 'disabled' }], warnings: [] };
+  }
+  const plans = buildTicketPagePlans(normalized);
+  if (plans.length === 0) {
+    return { applied: [], skipped: [{ section: 'ticketPages', reason: 'no pages configured' }], warnings: [] };
+  }
+
+  const session = entry.session;
+  const base = session.base;
+  await ensureActiveEvent(entry, eventId);
+
+  const applied = [];
+  const skipped = [];
+  const warnings = [];
+
+  for (const plan of plans) {
+    const pageConfig = plan.page || {};
+
+    // 1. Create blank ticket page via POST /admin/data/post_manage_tickets.php
+    const createdPageResp = await session.request('POST', `${base}/admin/data/post_manage_tickets.php`, { form: {} });
+    if (isLoginOrOrgBounce(createdPageResp)) {
+      const err = new Error('Admin session expired while creating ticket page.');
+      err.sessionExpired = true;
+      throw err;
+    }
+    let currentFormName = '';
+    try { currentFormName = new URL(createdPageResp.url).searchParams.get('form_name') || ''; } catch (_) {}
+    if (!currentFormName) {
+      throw new Error(`Could not determine created ticket form name from redirect URL (${createdPageResp.url}).`);
+    }
+    applied.push({ section: 'ticketPageForm', action: 'create', formName: currentFormName });
+
+    // 2. Load form defaults and save rename + title + settings
+    const formPageResp = await session.request('GET', `${base}/admin/ticket_form.php?form_name=${encodeURIComponent(currentFormName)}`);
+    const scrapedForm = scrapeFormValues(formPageResp.body, /ticket-form-id|onblur-form_name/i);
+    const formValues = { ...scrapedForm.values };
+    const ticketFormId = formValues.id || scrapeTicketFormId(formPageResp.body);
+    if (!ticketFormId) {
+      throw new Error(`Could not read ticket form ID for "${currentFormName}".`);
+    }
+
+    const needsRename = Boolean(plan.targetFormName && currentFormName !== plan.targetFormName);
+    const targetFormName = needsRename ? plan.targetFormName : currentFormName;
+    const targetTitle = pageConfig.displayName || targetFormName;
+    const settings = pageConfig.settings || {};
+
+    formValues.id = String(ticketFormId);
+    formValues.event_id = formValues.event_id || String(eventId);
+    formValues.form_name = targetFormName;
+    formValues.form_title = targetTitle;
+
+    const ticketFormReferer = `${base}/admin/ticket_form.php?form_name=${encodeURIComponent(currentFormName)}`;
+    if (needsRename || String(scrapedForm.values.form_title || '') !== String(targetTitle)) {
+      const r = await session.request('POST', `${base}/ajax/post_ticket_form.php`, {
+        form: formValues,
+        headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: ticketFormReferer },
+      });
+      const body = parseJsonSafe(r.body);
+      if (r.status >= 400 || (body.resultCode && body.resultCode !== '001')) {
+        warnings.push({ section: 'ticketPageSettings', formName: targetFormName, message: body.reason || body.message || `post_ticket_form failed (HTTP ${r.status})` });
+      } else {
+        if (needsRename) applied.push({ section: 'ticketPageForm', action: 'rename', from: currentFormName, to: targetFormName });
+        applied.push({ section: 'ticketPageSettings', formName: targetFormName, selector: '#onblur-form_title', applied: true, value: targetTitle });
+      }
+    }
+    currentFormName = targetFormName;
+
+    const toggleOverrides = [
+      ['no_link', '#onchange-no_link', settings.allowGuestUpdates ? '1' : '0'],
+      ['credit_card', '#onchange-credit_card', settings.creditCard ? '1' : '0'],
+      ['send_invoice', '#onchange-send_invoice', settings.sendInvoice ? '1' : '0'],
+      ['cash', '#onchange-cash', settings.cash ? '1' : '0'],
+      ['check_book', '#onchange-check_book', settings.check ? '1' : '0'],
+      ['show_qr_code', '#onchange-show_qr_code', settings.showQrCode ? '1' : '0'],
+    ];
+    const changedToggles = [];
+    for (const [field, selector, val] of toggleOverrides) {
+      if (String(formValues[field] ?? '') === val) {
+        skipped.push({ section: 'ticketPageSettings', formName: currentFormName, selector, skipped: true, reason: 'already set', value: val });
+      } else {
+        formValues[field] = val;
+        changedToggles.push({ selector, value: val });
+      }
+    }
+    if (changedToggles.length > 0) {
+      const r = await session.request('POST', `${base}/ajax/v3/post_ticket_form.php`, {
+        form: formValues,
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `${base}/admin/ticket_form.php?form_name=${encodeURIComponent(currentFormName)}`,
+        },
+      });
+      const body = parseJsonSafe(r.body);
+      if (r.status < 400 && (body.resultCode === '001' || body.success === true)) {
+        for (const t of changedToggles) {
+          applied.push({ section: 'ticketPageSettings', formName: currentFormName, selector: t.selector, applied: true, value: t.value });
+        }
+      } else {
+        warnings.push({ section: 'ticketPageSettings', formName: currentFormName, message: body.reason || body.message || `v3/post_ticket_form failed (HTTP ${r.status})` });
+      }
+    }
+
+    // 3. Create individual, sponsor, and underwriting records + their custom questions
+    const createdTargets = { individual: [], sponsor: [], underwriting: [] };
+
+    const individualList = Array.isArray(pageConfig.individualTickets) ? pageConfig.individualTickets : [];
+    const individualResults = await mapWithConcurrency(individualList, recordConcurrency, async (ticket) => {
+      const name = String(ticket.name || 'Ticket');
+      const r = await session.request('POST', `${base}/ajax/post_individual_ticket.php`, {
+        form: {
+          id: '',
+          ticket_form_id: String(ticketFormId),
+          name,
+          price: String(ticket.price ?? 0),
+          fmv: String(ticket.fairMarketValue ?? 0),
+          qty: String(ticket.ticketsPerPurchase ?? 1),
+          drop_down: '10',
+          availability: String(ticket.availability ?? 0),
+          hide_availability: '1',
+          sold_out: '0',
+          visible: ticket.visible === false ? '0' : '1',
+          sold_out_message: '',
+          bullets: '',
+        },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const ticketId = extractCreatedTicketId(r.body);
+      const qApplied = [];
+      if (ticketId) {
+        for (const q of Array.isArray(ticket.customQuestions) ? ticket.customQuestions : []) {
+          await httpSaveCustomQuestion(session, 'individual-ticket', ticketId, q);
+          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'individual', formName: currentFormName, record: name, question: q.question || 'Custom question' });
+        }
+      }
+      return { id: ticketId, name, qApplied };
+    });
+    for (const res of individualResults) {
+      if (res.id) createdTargets.individual.push({ id: res.id, name: res.name });
+      applied.push(...res.qApplied);
+      applied.push({ section: 'ticketPageRecord', type: 'individual', formName: currentFormName, name: res.name });
+    }
+
+    const sponsorList = Array.isArray(pageConfig.sponsors) ? pageConfig.sponsors : [];
+    const sponsorResults = await mapWithConcurrency(sponsorList, recordConcurrency, async (sponsor) => {
+      const title = String(sponsor.title || 'Sponsor');
+      const r = await session.request('POST', `${base}/ajax/post_sponsor_ticket.php`, {
+        form: {
+          id: '',
+          ticket_form_id: String(ticketFormId),
+          title,
+          price: String(sponsor.price ?? 0),
+          fmv: String(sponsor.fairMarketValue ?? 0),
+          ticket: String(sponsor.ticketsPerPurchase ?? 0),
+          availability: String(sponsor.availability ?? 0),
+          hide_availability: '1',
+          sold_out: '0',
+          visible: sponsor.visible === false ? '0' : '1',
+          sold_out_message: '',
+          bullets: '',
+        },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const sponsorId = extractCreatedTicketId(r.body);
+      const qApplied = [];
+      if (sponsorId) {
+        for (const q of Array.isArray(sponsor.customQuestions) ? sponsor.customQuestions : []) {
+          await httpSaveCustomQuestion(session, 'sponsor-ticket', sponsorId, q);
+          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'sponsor', formName: currentFormName, record: title, question: q.question || 'Custom question' });
+        }
+      }
+      return { id: sponsorId, name: title, qApplied };
+    });
+    for (const res of sponsorResults) {
+      if (res.id) createdTargets.sponsor.push({ id: res.id, name: res.name });
+      applied.push(...res.qApplied);
+      applied.push({ section: 'ticketPageRecord', type: 'sponsor', formName: currentFormName, name: res.name });
+    }
+
+    const underwritingList = Array.isArray(pageConfig.underwriting) ? pageConfig.underwriting : [];
+    const underwritingResults = await mapWithConcurrency(underwritingList, recordConcurrency, async (uw) => {
+      const title = String(uw.title || 'Underwriting');
+      const r = await session.request('POST', `${base}/ajax/post_underwriting_ticket.php`, {
+        form: {
+          id: '',
+          ticket_form_id: String(ticketFormId),
+          title,
+          price: String(uw.price ?? 0),
+          fmv: String(uw.fairMarketValue ?? 0),
+          availability: String(uw.availability ?? 0),
+          hide_availability: '1',
+          sold_out: '0',
+          visible: uw.visible === false ? '0' : '1',
+          sold_out_message: '',
+          bullets: '',
+        },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const uwId = extractCreatedTicketId(r.body);
+      const qApplied = [];
+      if (uwId) {
+        for (const q of Array.isArray(uw.customQuestions) ? uw.customQuestions : []) {
+          await httpSaveCustomQuestion(session, 'underwriting-ticket', uwId, q);
+          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'underwriting', formName: currentFormName, record: title, question: q.question || 'Custom question' });
+        }
+      }
+      return { id: uwId, name: title, qApplied };
+    });
+    for (const res of underwritingResults) {
+      if (res.id) createdTargets.underwriting.push({ id: res.id, name: res.name });
+      applied.push(...res.qApplied);
+      applied.push({ section: 'ticketPageRecord', type: 'underwriting', formName: currentFormName, name: res.name });
+    }
+
+    // 4. Selections
+    for (const selection of Array.isArray(pageConfig.selections) ? pageConfig.selections : []) {
+      const choice = String(selection?.name || '').trim();
+      if (!choice) continue;
+      const selectable = resolveSelectionSelectable(selection, createdTargets, ticketFormId);
+      if (selectable.warning) {
+        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, message: selectable.warning });
+      }
+      const r = await session.request('POST', `${base}/ajax/admin/modify-tickets.php`, {
+        form: {
+          action: 'save-meal-choice',
+          id: '0',
+          ticket_form_id: String(ticketFormId),
+          choice,
+          description: String(selection?.description || ''),
+          selectable_id: String(selectable.id),
+          selectable_type: selectable.type,
+        },
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const body = parseJsonSafe(r.body);
+      if (r.status >= 400 || !body?.success) {
+        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, message: body?.message || `HTTP ${r.status}` });
+      } else {
+        applied.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, id: body?.selection?.id || null, showOn: selectable.label });
+      }
+    }
+
+    const pageCustomQuestions = Array.isArray(pageConfig.pageCustomQuestions) ? pageConfig.pageCustomQuestions : [];
+    if (pageCustomQuestions.length > 0) {
+      warnings.push({ formName: currentFormName, feature: 'pageCustomQuestions', message: 'Page-level custom questions are not wired yet.' });
+    }
+  }
+
+  const firstFormName = plans[0]?.targetFormName || 'tix';
+  const publicUrl = ticketPagePublicUrl(base, eventSlug, firstFormName);
+  return { applied, skipped, warnings, publicUrl, primaryFormName: firstFormName };
+}
+
 async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionPool, sessionDir } = {}) {
   const base = String(payload.baseUrl).replace(/\/$/, '');
   return withAdminSession({
@@ -323,6 +947,22 @@ async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionP
       timeZone: e.timezone || 'America/Chicago', openAuctionEarly: 'true',
       firstName: e.contactFirstName || '', lastName: e.contactLastName || '', email: e.contactEmail || '', phone: digitsOnly(e.contactPhone),
       copyFromEvent: '0',
+      copyAuctionSettings: 'false',
+      copyBidders: 'false',
+      copyBidderCustomQuestions: 'false',
+      copyItems: 'false',
+      copyItemCustomQuestions: 'false',
+      copyLandingPage: 'false',
+      copyDonationTTGSettings: 'false',
+      copyDonationTTGCustomQuestions: 'false',
+      copyTicketPages: 'false',
+      copyTicketCustomQuestions: 'false',
+      copyTableSeating: 'false',
+      moveTicketSales: 'false',
+      copyComposedTexts: 'false',
+      copyComposedEmails: 'false',
+      copyMerchantAccount: 'false',
+      copyCustomCss: 'false',
     };
     const resp = await session.request('POST', `${base}/ajax/admin/organization/events.php`, {
       form, headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -346,7 +986,35 @@ async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionP
       throw err;
     }
     const eventSlug = json.slug ?? json.data?.slug ?? e.slug;
-    return { ok: true, eventId: id, eventSlug, eventName: e.name, adminUrl: `${base}/events/${eventSlug}` };
+
+    let auctionSettingsResult = null;
+    if (payload.auctionSettings && payload.auctionSettings.enabled !== false) {
+      try {
+        auctionSettingsResult = await httpApplyAuctionSettings(entry, id, eventSlug, payload.auctionSettings);
+      } catch (error) {
+        auctionSettingsResult = { applied: [], skipped: [], warnings: [{ section: 'auctionSettings', message: error.message }] };
+      }
+    }
+
+    let ticketPagesResult = null;
+    if (payload.ticketPages && payload.ticketPages.enabled) {
+      try {
+        ticketPagesResult = await httpApplyTicketPages(entry, id, eventSlug, payload.ticketPages);
+      } catch (error) {
+        ticketPagesResult = { applied: [], skipped: [], warnings: [{ section: 'ticketPages', message: error.message }] };
+      }
+    }
+
+    return {
+      ok: true,
+      eventId: id,
+      eventSlug,
+      eventName: e.name,
+      adminUrl: `${base}/events/${eventSlug}`,
+      publicUrl: ticketPagesResult?.publicUrl || ticketPagePublicUrl(base, eventSlug),
+      auctionSettings: auctionSettingsResult,
+      ticketPages: ticketPagesResult,
+    };
   });
 }
 
@@ -440,8 +1108,11 @@ module.exports = {
   assertAllowed,
   scrapeLoginForm,
   scrapeOrgForm,
+  scrapeFormValues,
   adminLogin,
   httpCreateEvent,
+  httpApplyAuctionSettings,
+  httpApplyTicketPages,
   httpApplyPostItemConfig,
   scrapeCsrfMeta,
   scrapeTicketFormId,
@@ -449,4 +1120,5 @@ module.exports = {
   digitsOnly,
   parseEventResult,
   QUANTITY_TIER_CONCURRENCY,
+  TICKET_RECORD_CONCURRENCY,
 };
