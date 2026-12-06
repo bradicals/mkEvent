@@ -1180,3 +1180,80 @@ test('solveRecaptcha gives up on a box that ignores two clicks', async () => {
   assert.equal(await fallback.solveRecaptcha(fake.page, fake.options), false);
   assert.equal(boxClicks(), 2);
 });
+
+// A fake Stripe card frame whose ZIP field is not showing when first checked.
+function fakeStripeCardPage({ zipAppears }) {
+  const filled = {};
+  const field = (placeholder) => ({
+    fill: async (value) => { filled[placeholder] = value; },
+    isVisible: async () => false,
+    waitFor: async () => { if (placeholder === '12345' && !zipAppears) throw new Error('Timeout'); },
+  });
+  return {
+    filled,
+    frameLocator: () => ({ first: () => ({ getByPlaceholder: field }) }),
+    locator: () => ({ waitFor: async () => {} }),
+  };
+}
+
+test('fillStripeCard fills the ZIP when its field shows up a moment late', async () => {
+  const page = fakeStripeCardPage({ zipAppears: true });
+  await fallback.fillStripeCard(page);
+  assert.equal(page.filled['12345'], '33101');
+});
+
+test('fillStripeCard goes on without a ZIP when the card form has no ZIP field', async () => {
+  const page = fakeStripeCardPage({ zipAppears: false });
+  await fallback.fillStripeCard(page);
+  assert.equal(page.filled['1234 1234 1234 1234'], '4242424242424242');
+  assert.equal('12345' in page.filled, false);
+});
+
+// A fake checkout page whose Submit click fails, as Playwright's does when the button never becomes clickable.
+function fakeStuckSubmitPage({ disabled }) {
+  const input = (placeholder, value, invalid = false) => ({
+    tagName: 'INPUT', type: 'text', placeholder, value, offsetParent: {}, getAttribute: (name) => (name === 'aria-invalid' && invalid ? 'true' : null),
+  });
+  const cardFields = [
+    input('1234 1234 1234 1234', '4242 4242 4242 4242'),
+    input('MM / YY', '12 / 30'),
+    input('CVC', '123'),
+    { tagName: 'SELECT', type: 'select-one', name: 'country', value: 'US', offsetParent: {}, getAttribute: () => null },
+    input('12345', '', true),
+    input('', ''),
+  ];
+  const screenshots = [];
+  return {
+    screenshots,
+    locator: (selector) => {
+      if (selector === 'button.submit-payment') {
+        return { scrollIntoViewIfNeeded: async () => {}, click: async () => { throw new Error('locator.click: Timeout 30000ms exceeded.'); }, isDisabled: async () => disabled };
+      }
+      return { waitFor: async () => {} };
+    },
+    frameLocator: () => ({ first: () => ({ locator: () => ({ evaluateAll: async (fn) => fn(cardFields) }) }) }),
+    screenshot: async ({ path }) => { screenshots.push(path); },
+  };
+}
+
+test('completeTicketCheckout reports the card form and saves a screenshot when Submit stays disabled', async () => {
+  const logDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'mkevent-submit-'));
+  const page = fakeStuckSubmitPage({ disabled: true });
+  let message = '';
+  await fallback.completeTicketCheckout(page, { logDir }).catch((err) => { message = err.message; });
+
+  assert.match(message, /Submit stayed disabled/);
+  assert.match(message, /12345: empty, marked invalid/);
+  assert.match(message, /country: "US"/);
+  assert.match(message, /1234 1234 1234 1234: 19 characters/);
+  assert.doesNotMatch(message, /4242/, 'card digits stay out of the log');
+  assert.doesNotMatch(message, /; : empty/, 'unlabelled helper inputs are left out');
+  assert.equal(page.screenshots.length, 1);
+  assert.ok(page.screenshots[0].startsWith(logDir) && message.includes(page.screenshots[0]));
+});
+
+test('completeTicketCheckout passes on the original error when Submit fails for another reason', async () => {
+  const page = fakeStuckSubmitPage({ disabled: false });
+  await assert.rejects(fallback.completeTicketCheckout(page), /Timeout 30000ms exceeded/);
+  assert.equal(page.screenshots.length, 0);
+});

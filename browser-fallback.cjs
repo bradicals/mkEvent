@@ -1490,8 +1490,10 @@ async function fillStripeCard(page, cardNumber = '4242424242424242', expiry = '1
   await stripeFrame.getByPlaceholder('1234 1234 1234 1234').fill(cardNumber);
   await stripeFrame.getByPlaceholder('MM / YY').fill(expiry);
   await stripeFrame.getByPlaceholder('CVC').fill(cvc);
+  // Stripe can draw the ZIP field a moment after the others. A skipped ZIP leaves the card
+  // incomplete and Submit disabled, so give the field a couple of seconds to appear.
   const zipField = stripeFrame.getByPlaceholder('12345');
-  if (await zipField.isVisible().catch(() => false)) {
+  if (await zipField.waitFor({ state: 'visible', timeout: 2000 }).then(() => true, () => false)) {
     await zipField.fill(zip);
   }
   await page.locator('button.submit-payment').waitFor({ state: 'visible', timeout: 10000 });
@@ -1688,12 +1690,41 @@ async function solveRecaptcha(page, {
 // A click sent right after a scroll can be delivered to what was under that spot before the
 // scroll, which is Stripe's card frame, so Submit never receives it. That stray click only
 // focuses the card number, so clicking Submit once more is safe.
-async function openConfirmationModal(page) {
+// The page enables Submit only once Stripe reports the card form complete. When it stays
+// disabled, say what each card field held (lengths only, never the digits) and keep a screenshot.
+async function describeDisabledSubmit(page, logDir) {
+  const fields = await page.frameLocator('iframe[name*="__privateStripeFrame"]').first()
+    .locator('input, select')
+    .evaluateAll((elements) => elements.map((el) => {
+      const label = el.placeholder || el.getAttribute('aria-label') || el.name;
+      if (!label || el.type === 'hidden') return ''; // Stripe's own helper inputs
+      const value = el.tagName === 'SELECT' ? `"${el.value}"` : (el.value ? `${el.value.length} characters` : 'empty');
+      const invalid = el.getAttribute('aria-invalid') === 'true' ? ', marked invalid' : '';
+      return `${label}: ${value}${invalid}${el.offsetParent ? '' : ', hidden'}`;
+    }).filter(Boolean))
+    .catch((err) => [`could not be read (${String(err.message).split('\n')[0]})`]);
+  let screenshot = 'not saved';
+  try {
+    const fs = require('fs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const screenshotPath = require('path').join(logDir, `fallback-failure-${new Date().toISOString().replace(/[:.]/g, '-')}-submit-disabled.png`);
+    await page.screenshot({ path: screenshotPath, fullPage: true });
+    screenshot = screenshotPath;
+  } catch (_) {
+    // diagnostics only
+  }
+  return `Submit stayed disabled, so the card form never reported complete. Card fields: ${fields.join('; ') || 'none found'}. Screenshot: ${screenshot}`;
+}
+
+async function openConfirmationModal(page, logDir = LOG_DIR) {
   const submitButton = page.locator('button.submit-payment');
   const confirmationModal = page.locator('#confirmation-modal');
   const opened = (timeout) => confirmationModal.waitFor({ state: 'visible', timeout }).then(() => true, () => false);
   await submitButton.scrollIntoViewIfNeeded();
-  await submitButton.click();
+  await submitButton.click().catch(async (err) => {
+    if (await submitButton.isDisabled().catch(() => false)) throw new Error(await describeDisabledSubmit(page, logDir));
+    throw err;
+  });
   if (await opened(2000)) return true;
   process.stderr.write('[fallback] Confirmation modal did not open; clicking Submit again.\n');
   // Short timeout: if the modal opened late it now covers Submit, and this click must not hang on it.
@@ -1701,8 +1732,8 @@ async function openConfirmationModal(page) {
   return opened(5000);
 }
 
-async function completeTicketCheckout(page, { interactiveRecaptcha = false } = {}) {
-  if (!await openConfirmationModal(page)) {
+async function completeTicketCheckout(page, { interactiveRecaptcha = false, logDir = LOG_DIR } = {}) {
+  if (!await openConfirmationModal(page, logDir)) {
     const checkoutIssue = await page.evaluate(() => {
       const invalidField = document.querySelector('[aria-invalid="true"], .is-invalid, .error, .invalid');
       if (invalidField) {
@@ -3947,4 +3978,5 @@ module.exports = {
   solveRecaptcha,
   launchCheckoutBrowser,
   completeTicketCheckout,
+  fillStripeCard,
 };
