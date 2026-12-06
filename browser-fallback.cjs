@@ -3076,8 +3076,10 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
           });
         });
       }
-      const baseConcurrency = ticketPurchaseConcurrencyForPlan(supportedExecutionPlan);
-      const concurrency = options.requiresInteractiveRecaptcha ? 1 : baseConcurrency;
+      // Captcha runs used to go one at a time so a person could click through each challenge.
+      // Installed Chrome is rarely challenged and the solver takes the rest, so they run in
+      // parallel like any other (8 purchases: 68 s at 4 at a time vs 135 s, cbodev2, 2026-12-05).
+      const concurrency = ticketPurchaseConcurrencyForPlan(supportedExecutionPlan);
       const customOrdinals = Array.isArray(options.purchaseOrdinals) && options.purchaseOrdinals.length === supportedExecutionPlan.length
         ? options.purchaseOrdinals
         : null;
