@@ -1497,36 +1497,239 @@ async function fillStripeCard(page, cardNumber = '4242424242424242', expiry = '1
   await page.locator('button.submit-payment').waitFor({ state: 'visible', timeout: 10000 });
 }
 
-async function completeTicketCheckout(page, { interactiveRecaptcha = false } = {}) {
+// reCAPTCHA solving for the test environments' create-payment guard.
+// Design: docs/superpowers/specs/2026-12-05-recaptcha-jev-solver-design.md
+const RECAPTCHA_JEV_URL = 'https://api.typesafe.ai/v1/systemone';
+const RECAPTCHA_JEV_MODEL = 'jev-preview';
+const RECAPTCHA_PICK_THRESHOLD = 0.5;
+const RECAPTCHA_ASSET_REF = 'recaptcha-grid-image';
+// size=invisible is the score-based badge frame, which has no checkbox to tick.
+const RECAPTCHA_ANCHOR_FRAME = 'iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]), iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"])';
+const RECAPTCHA_CHALLENGE_FRAME = 'iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"]';
+const RECAPTCHA_REJECTED = '.rc-imageselect-incorrect-response:visible, .rc-imageselect-error-select-more:visible, .rc-imageselect-error-dynamic-more:visible, .rc-imageselect-error-select-something:visible';
+const RECAPTCHA_TARGET_WORD ='.rc-imageselect-desc-wrapper strong, .rc-imageselect-desc-no-canonical strong, .rc-imageselect-desc strong';
+
+function buildRecaptchaGridRequest(target, tileCount, imageBase64) {
+  const side = { 9: 3, 16: 4 }[tileCount];
+  // Backticks mark state references in Jev instructions, so none may come from the page.
+  const what = String(target || '').replace(/`/g, '').trim();
+  if (!side || !what) return null;
+  const questions = {};
+  for (let n = 1; n <= tileCount; n += 1) {
+    const where = `(row ${Math.ceil(n / side)}, column ${((n - 1) % side) + 1})`;
+    questions[`c${n}`] = {
+      type: 'noul',
+      instructions: side === 3
+        ? `\`grid\` is a 3x3 grid of 9 separate photos, numbered 1 to 9 left to right, top to bottom. Does photo ${n} ${where} show ${what}, even partially?`
+        : `\`grid\` is one photo cut into a 4x4 grid of 16 tiles, numbered 1 to 16 left to right, top to bottom. Does tile ${n} ${where} show any part of ${what}?`,
+    };
+  }
+  return {
+    model: RECAPTCHA_JEV_MODEL,
+    state: { grid: RECAPTCHA_ASSET_REF },
+    assets: { [RECAPTCHA_ASSET_REF]: { type: 'image', format: 'jpg', data_base64: imageBase64 } },
+    questions,
+  };
+}
+
+function pickRecaptchaTiles(answers, tileCount, threshold = RECAPTCHA_PICK_THRESHOLD) {
+  const tiles = [];
+  for (let n = 1; n <= tileCount; n += 1) {
+    const probability = answers?.[`c${n}`]?.noul;
+    if (typeof probability === 'number' && probability >= threshold) tiles.push(n);
+  }
+  return tiles;
+}
+
+// Resolves to the 1-based tiles to click, or null when the layout is not one we know how to describe.
+async function askJevForRecaptchaTiles(target, tileCount, imageBuffer, { apiKey, fetchImpl = fetch, timeoutMs = 15000 } = {}) {
+  const request = buildRecaptchaGridRequest(target, tileCount, imageBuffer.toString('base64'));
+  if (!request) return null;
+  const resp = await fetchImpl(RECAPTCHA_JEV_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'TypeSafe-Danger-Zone-Images': 'true',
+    },
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!resp.ok) {
+    throw new Error(`Jev request failed (HTTP ${resp.status}): ${String(await resp.text()).slice(0, 300)}`);
+  }
+  return pickRecaptchaTiles((await resp.json()).answers, tileCount);
+}
+
+// Only the ticked checkbox counts: a score-based reCAPTCHA on the same page keeps
+// [name="g-recaptcha-response"] filled, so that field would report solved too early.
+async function recaptchaIsSolved(anchorFrame) {
+  return await anchorFrame.locator('#recaptcha-anchor[aria-checked="true"]').count() > 0;
+}
+
+// Replacement photos fade in, and a half-faded photo is easy to misjudge. Two identical
+// screenshots in a row mean the grid has stopped changing; give up waiting after maxWaitMs.
+async function screenshotSettledRecaptchaGrid(page, challenge, { maxWaitMs = 6000, intervalMs = 300 } = {}) {
+  const grid = challenge.locator('.rc-imageselect-target');
+  let shot = await grid.screenshot({ type: 'jpeg', quality: 80 });
+  for (let waited = 0; waited < maxWaitMs; waited += intervalMs) {
+    await page.waitForTimeout(intervalMs);
+    const next = await grid.screenshot({ type: 'jpeg', quality: 80 });
+    if (next.equals(shot)) break;
+    shot = next;
+  }
+  return shot;
+}
+
+// Keeps what the solver was shown, next to the failure screenshots, so a failed solve can be read afterwards.
+function saveRecaptchaGrid(dir, name, image) {
+  try {
+    const fs = require('fs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(require('path').join(dir, name), image);
+  } catch (_) {
+    // diagnostics only; never worth failing a solve over
+  }
+}
+
+// Never throws: any failure returns false so the caller's wait-for-a-person path still runs.
+// A round is one look at the grid. Only Verify presses count against the answer budget, because
+// "click until none are left" grids take several looks per answer; maxRounds stops a grid that
+// never runs out of new photos.
+async function solveRecaptcha(page, {
+  apiKey = process.env.TYPESAFE_API_KEY, fetchImpl = fetch, maxVerifies = 5, maxRounds = 25, gridDir = LOG_DIR,
+} = {}) {
+  if (!apiKey) {
+    process.stderr.write('[fallback] TYPESAFE_API_KEY is not set; leaving reCAPTCHA to a person.\n');
+    return false;
+  }
+  try {
+    // Stop waiting for a checkbox as soon as the checkout succeeds without one.
+    const anchorElement = await Promise.race([
+      page.waitForSelector(RECAPTCHA_ANCHOR_FRAME, { timeout: 10000 }),
+      page.waitForURL(/confirmation/, { timeout: 10000 }).then(() => null),
+    ]).catch(() => null);
+    if (!anchorElement) return false;
+    const anchorFrame = await anchorElement.contentFrame();
+    // A click sent just after the box appears can be delivered to the page instead of the box's
+    // frame, so the box never sees it. If nothing happened, click it once more.
+    let challengeElement = null;
+    for (let attempt = 1; attempt <= 2 && !challengeElement; attempt += 1) {
+      if (attempt === 2) process.stderr.write('[fallback] reCAPTCHA box did not respond; clicking it again.\n');
+      await anchorFrame.locator('#recaptcha-anchor').click({ timeout: 5000 });
+      await page.waitForTimeout(1500);
+      if (await recaptchaIsSolved(anchorFrame)) return true;
+      challengeElement = await page.waitForSelector(RECAPTCHA_CHALLENGE_FRAME, { state: 'visible', timeout: 5000 }).catch(() => null);
+    }
+    if (!challengeElement) return await recaptchaIsSolved(anchorFrame);
+    const challenge = await challengeElement.contentFrame();
+    const tileLocator = challenge.locator('.rc-imageselect-tile');
+
+    const solveStamp = new Date().toISOString().replace(/[:.]/g, '-');
+    let verifies = 0;
+    let round = 0;
+    while (round < maxRounds && verifies < maxVerifies) {
+      round += 1;
+      // No grid on screen means either Google accepted the last Verify late, or it is refusing to serve one.
+      const gridShown = await challenge.locator('.rc-imageselect-tile img').first()
+        .waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      if (!gridShown) return await recaptchaIsSolved(anchorFrame);
+      const target = (await challenge.locator(RECAPTCHA_TARGET_WORD).first().innerText({ timeout: 3000 })).trim();
+      const tileCount = await tileLocator.count();
+      const screenshot = await screenshotSettledRecaptchaGrid(page, challenge);
+      const tiles = await askJevForRecaptchaTiles(target, tileCount, screenshot, { apiKey, fetchImpl });
+      if (!tiles) {
+        process.stderr.write(`[fallback] reCAPTCHA layout with ${tileCount} tiles is not supported; leaving it to a person.\n`);
+        return false;
+      }
+      const gridName = `recaptcha-${solveStamp}-round${String(round).padStart(2, '0')}-${target.replace(/[^a-z0-9]+/gi, '_')}-picked-${tiles.join('-') || 'none'}.jpg`;
+      saveRecaptchaGrid(gridDir, gridName, screenshot);
+      if (round === 1) process.stderr.write(`[fallback] reCAPTCHA grid images are kept in ${gridDir} as recaptcha-${solveStamp}-*.jpg\n`);
+      process.stderr.write(`[fallback] reCAPTCHA round ${round}: target "${target}", ${tileCount} tiles, picking [${tiles.join(', ')}]\n`);
+
+      for (const tileNumber of tiles) {
+        const tile = tileLocator.nth(tileNumber - 1);
+        const alreadySelected = await tile.evaluate((el) => el.classList.contains('rc-imageselect-tileselected'));
+        if (!alreadySelected) await tile.click();
+      }
+      await page.waitForTimeout(600);
+
+      // On "click until none are left" grids a clicked tile is swapped for a new photo and never
+      // stays selected, so the new photos need their own round before Verify.
+      const replacing = tiles.length > 0 && (
+        await challenge.locator('.rc-imageselect-dynamic-selected').count() > 0
+        || await challenge.locator('.rc-imageselect-tileselected').count() === 0
+      );
+      if (replacing) {
+        await challenge.waitForFunction(() => !document.querySelector('.rc-imageselect-dynamic-selected'), null, { timeout: 8000 }).catch(() => {});
+        await page.waitForTimeout(700);
+        continue;
+      }
+
+      await challenge.locator('#recaptcha-verify-button').click();
+      verifies += 1;
+      // Acceptance can take a few seconds; a visible error line means the answer was rejected.
+      for (let waited = 0; waited < 5000; waited += 500) {
+        await page.waitForTimeout(500);
+        if (await recaptchaIsSolved(anchorFrame)) return true;
+        if (await challenge.locator(RECAPTCHA_REJECTED).count()) break;
+      }
+    }
+    process.stderr.write(`[fallback] reCAPTCHA not solved after ${verifies} Verify presses over ${round} rounds; leaving it to a person.\n`);
+    return false;
+  } catch (err) {
+    // A bad header value makes fetch quote the Authorization header in its error, so mask the key.
+    process.stderr.write(`[fallback] reCAPTCHA solver stopped: ${String(err.message).split(apiKey).join('***')}\n`);
+    return false;
+  }
+}
+
+// Clicks Submit and reports whether the confirmation dialog opened.
+// A click sent right after a scroll can be delivered to what was under that spot before the
+// scroll, which is Stripe's card frame, so Submit never receives it. That stray click only
+// focuses the card number, so clicking Submit once more is safe.
+async function openConfirmationModal(page) {
   const submitButton = page.locator('button.submit-payment');
+  const confirmationModal = page.locator('#confirmation-modal');
+  const opened = (timeout) => confirmationModal.waitFor({ state: 'visible', timeout }).then(() => true, () => false);
   await submitButton.scrollIntoViewIfNeeded();
   await submitButton.click();
-  const confirmationModal = page.locator('#confirmation-modal');
-  const modalVisible = await confirmationModal.waitFor({ state: 'visible', timeout: 5000 })
-    .then(() => true)
-    .catch(async () => {
-      const checkoutIssue = await page.evaluate(() => {
-        const invalidField = document.querySelector('[aria-invalid="true"], .is-invalid, .error, .invalid');
-        if (invalidField) {
-          const label = invalidField.getAttribute('aria-label')
-            || invalidField.getAttribute('name')
-            || invalidField.getAttribute('id')
-            || invalidField.textContent
-            || invalidField.className
-            || 'unknown field';
-          return `Checkout validation failed near ${String(label).trim()}`;
-        }
-        const dialog = document.querySelector('#confirmation-modal');
-        if (dialog && dialog.hasAttribute('open')) return '';
-        return 'Checkout confirmation modal did not open after submit.';
-      });
-      throw new Error(checkoutIssue || 'Checkout confirmation modal did not open after submit.');
+  if (await opened(2000)) return true;
+  process.stderr.write('[fallback] Confirmation modal did not open; clicking Submit again.\n');
+  // Short timeout: if the modal opened late it now covers Submit, and this click must not hang on it.
+  await submitButton.click({ timeout: 2000 }).catch(() => undefined);
+  return opened(5000);
+}
+
+async function completeTicketCheckout(page, { interactiveRecaptcha = false } = {}) {
+  if (!await openConfirmationModal(page)) {
+    const checkoutIssue = await page.evaluate(() => {
+      const invalidField = document.querySelector('[aria-invalid="true"], .is-invalid, .error, .invalid');
+      if (invalidField) {
+        const label = invalidField.getAttribute('aria-label')
+          || invalidField.getAttribute('name')
+          || invalidField.getAttribute('id')
+          || invalidField.textContent
+          || invalidField.className
+          || 'unknown field';
+        return `Checkout validation failed near ${String(label).trim()}`;
+      }
+      const dialog = document.querySelector('#confirmation-modal');
+      if (dialog && dialog.hasAttribute('open')) return '';
+      return 'Checkout confirmation modal did not open after submit.';
     });
-  if (modalVisible) {
-    await page.locator('.confirm-checkout').click();
+    throw new Error(checkoutIssue || 'Checkout confirmation modal did not open after submit.');
   }
+  await page.locator('.confirm-checkout').click();
   if (interactiveRecaptcha) {
     process.stderr.write('[fallback] Waiting for checkout confirmation (if reCAPTCHA appears, check the box and click Submit to finish)…\n');
+    if (await solveRecaptcha(page)) {
+      // The page wants the whole submit again: Submit reopens the confirmation dialog, and its
+      // Checkout button is what sends the payment with the solved captcha.
+      if (await openConfirmationModal(page).catch(() => false)) {
+        await page.locator('.confirm-checkout').click({ timeout: 5000 }).catch(() => {});
+      }
+    }
   }
   await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
   await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
@@ -3591,6 +3794,26 @@ async function createEventViaAdmin(payload) {
   }
 }
 
+// The test environments' create-payment guard shows a reCAPTCHA to Playwright's bundled
+// Chromium, which tells the page it is automated. Installed Chrome with that flag off was
+// not challenged (cbodev2, 2026-12-05), so captcha runs use it when it will start.
+async function launchCheckoutBrowser(browserType, { headed = false, captchaRun = false } = {}) {
+  const bundled = { headless: !headed, args: ['--ignore-certificate-errors'] };
+  if (captchaRun && browserType.name() === 'chromium') {
+    try {
+      return await browserType.launch({
+        ...bundled,
+        channel: 'chrome',
+        args: [...bundled.args, '--disable-blink-features=AutomationControlled'],
+        ignoreDefaultArgs: ['--enable-automation'],
+      });
+    } catch (err) {
+      process.stderr.write(`[fallback] Could not start installed Chrome (${String(err.message).split('\n')[0]}); using bundled Chromium, so a reCAPTCHA is likely.\n`);
+    }
+  }
+  return browserType.launch(bundled);
+}
+
 async function applyStandalonePostCreateActivity(payload) {
   const playwright = requirePlaywright();
   const browserType = playwright[payload.browser || 'chromium'];
@@ -3607,10 +3830,9 @@ async function applyStandalonePostCreateActivity(payload) {
     && !pca.butlerCheckouts?.enabled
   );
 
-  const launchHeaded = HEADED || Boolean(payload.headed);
-  const browser = await browserType.launch({
-    headless: !launchHeaded,
-    args: ['--ignore-certificate-errors'],
+  const browser = await launchCheckoutBrowser(browserType, {
+    headed: HEADED || Boolean(payload.headed),
+    captchaRun: Boolean(payload.requiresInteractiveRecaptcha),
   });
   const page = await browser.newPage();
 
@@ -3719,4 +3941,10 @@ module.exports = {
   resolvePostCreatePurchaseTarget,
   resolvePostCreatePurchaseTargetForOrdinal,
   resolveSelectionSelectable,
+  buildRecaptchaGridRequest,
+  pickRecaptchaTiles,
+  askJevForRecaptchaTiles,
+  solveRecaptcha,
+  launchCheckoutBrowser,
+  completeTicketCheckout,
 };
