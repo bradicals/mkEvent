@@ -131,7 +131,15 @@ function savePresetLibrary(presets) {
 }
 
 function useConfig() {
-  const [cfg, setCfg] = useState(loadInitialConfig);
+  const [cfg, setCfgRaw] = useState(() => EVENT_MODEL.raiseTicketAvailabilityForPurchases(loadInitialConfig()));
+  // Every config change passes through here, so a ticket or sponsorship limit that the seeded
+  // purchases would exceed is raised in the form straight away. raiseTicketLimits: false is for
+  // an Availability field mid-typing, where a raise would move the number under the cursor; that
+  // field raises when it loses focus instead.
+  const setCfg = (update, { raiseTicketLimits = true } = {}) => setCfgRaw((current) => {
+    const next = typeof update === 'function' ? update(current) : update;
+    return raiseTicketLimits ? EVENT_MODEL.raiseTicketAvailabilityForPurchases(next) : next;
+  });
 
   // Save whenever api settings change
   useEffect(() => saveLocalSettings(cfg), [cfg.api]);
@@ -163,7 +171,7 @@ function useConfig() {
   const loadApiProfile = (profileId) => setCfg(current => EVENT_MODEL.applyApiProfile(current, profileId));
   const deleteApiProfile = (profileId) => setCfg(current => EVENT_MODEL.deleteApiProfile(current, profileId));
 
-  const setSection = (key) => (patch) => setCfg(c => ({ ...c, [key]: { ...c[key], ...patch } }));
+  const setSection = (key) => (patch, options) => setCfg(c => ({ ...c, [key]: { ...c[key], ...patch } }), options);
   return [cfg, setSection, setCfg, switchEnv, saveApiProfile, loadApiProfile, deleteApiProfile];
 }
 

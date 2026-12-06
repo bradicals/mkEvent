@@ -849,6 +849,52 @@
     };
   }
 
+  // Seeded ticket purchases must not sell a ticket or sponsorship out part-way through the run
+  // (the rest then fail with no "Add" control on the public page). Where they need more than an
+  // option's Availability, raise it to the need plus 10%. Returns the same config when nothing
+  // changes. Purchases are dealt out exactly as browser-fallback.cjs's
+  // resolvePostCreatePurchaseTargetForOrdinal does: tickets first, then sponsors, in turn.
+  function raiseTicketAvailabilityForPurchases(config) {
+    const ticketPages = normalizeTicketPages(config?.ticketPages);
+    const activity = normalizePostCreateActivity(config?.postCreateActivity, ticketPages);
+    const purchases = activity.ticketPurchases;
+    const page = ticketPages.pages[purchases.pageIndex];
+    if (!ticketPages.enabled || !activity.enabled || !purchases.enabled || !page) return config;
+
+    const options = [
+      ...page.individualTickets.map((_, index) => ({ list: 'individualTickets', type: 'individual-ticket', index })),
+      ...page.sponsors.map((_, index) => ({ list: 'sponsors', type: 'sponsor-ticket', index })),
+    ];
+    if (options.length === 0) return config;
+    const needed = options.map(() => 0);
+    if (purchases.targetMode === 'mixed') {
+      for (let ordinal = 0; ordinal < purchases.purchaseCount; ordinal += 1) {
+        needed[ordinal % options.length] += purchases.quantity;
+      }
+    } else {
+      const chosen = options.findIndex((option) => option.type === purchases.targetType && option.index === purchases.targetIndex);
+      if (chosen >= 0) needed[chosen] = purchases.purchaseCount * purchases.quantity;
+    }
+
+    const lists = { individualTickets: [...page.individualTickets], sponsors: [...page.sponsors] };
+    let raised = false;
+    options.forEach((option, at) => {
+      const record = lists[option.list][option.index];
+      if (needed[at] <= (Number(record.availability) || 0)) return;
+      // Whole-number maths: 370 * 1.1 is 407.00000000000006 and would round up to 408.
+      lists[option.list][option.index] = { ...record, availability: needed[at] + Math.ceil(needed[at] / 10) };
+      raised = true;
+    });
+    if (!raised) return config;
+    return {
+      ...config,
+      ticketPages: {
+        ...ticketPages,
+        pages: ticketPages.pages.map((existing, index) => (index === purchases.pageIndex ? { ...existing, ...lists } : existing)),
+      },
+    };
+  }
+
   // ── Lightweight faker for realistic bidder data ────────────────────────
   const FAKE_FIRST_NAMES = [
     'James','Mary','Robert','Patricia','John','Jennifer','Michael','Linda',
@@ -1904,6 +1950,7 @@
     pruneTicketPageItemSelections,
     findUnsupportedTicketPurchasePayments,
     proxyToolUrl,
+    raiseTicketAvailabilityForPurchases,
     randomEventName,
     resolveTicketPurchasePaymentSupport,
     serializeQuantityTiers,

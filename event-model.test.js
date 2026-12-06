@@ -1443,3 +1443,59 @@ test('butler checkouts: non-finite counts are dropped (imported recipes can carr
   }, model.DEFAULT_CONFIG.ticketPages);
   assert.deepEqual(normalized.butlerCheckouts, { enabled: true, perType: { Check: 1 } });
 });
+
+function configWithTicketPurchases(ticketPurchases, { tickets = 100, sponsors = 42, activityEnabled = true, pagesEnabled = true } = {}) {
+  const ticketPages = model.normalizeTicketPages({
+    enabled: pagesEnabled,
+    preset: 'custom',
+    pages: [{
+      formName: 'tix',
+      individualTickets: [{ name: 'General Admission', price: 100, ticketsPerPurchase: 1, availability: tickets, visible: true }],
+      sponsors: [{ title: 'Gold Sponsor', price: 1000, ticketsPerPurchase: 8, availability: sponsors, visible: true }],
+      underwriting: [{ title: 'Dessert Sponsor', price: 500, availability: 5, visible: true }],
+    }],
+  });
+  return {
+    basics: { name: 'Limits' },
+    ticketPages,
+    postCreateActivity: model.normalizePostCreateActivity({ enabled: activityEnabled, ticketPurchases }, ticketPages),
+  };
+}
+const availabilityOf = (config) => ({
+  ticket: config.ticketPages.pages[0].individualTickets[0].availability,
+  sponsor: config.ticketPages.pages[0].sponsors[0].availability,
+  underwriting: config.ticketPages.pages[0].underwriting[0].availability,
+});
+
+test('raiseTicketAvailabilityForPurchases raises every option a mixed run would sell out, to the need plus 10%', () => {
+  // The neoncrownbenefit run of 2026-12-05: 74 purchases of 10, alternating between the two options.
+  const config = configWithTicketPurchases({ targetMode: 'mixed', quantity: 10, paymentMix: { check: 19, cash: 24, invoice: 23, credit_card: 8 } });
+  const raised = model.raiseTicketAvailabilityForPurchases(config);
+  assert.deepEqual(availabilityOf(raised), { ticket: 407, sponsor: 407, underwriting: 5 });
+  assert.equal(raised.basics, config.basics);
+  assert.equal(model.raiseTicketAvailabilityForPurchases(raised), raised, 'a raised config needs nothing more');
+});
+
+test('raiseTicketAvailabilityForPurchases splits an odd mixed run the way the purchases are dealt out', () => {
+  const config = configWithTicketPurchases({ targetMode: 'mixed', quantity: 1, paymentMix: { check: 5 } }, { tickets: 1, sponsors: 1 });
+  // Purchases 1, 3 and 5 buy the ticket; 2 and 4 buy the sponsorship.
+  assert.deepEqual(availabilityOf(model.raiseTicketAvailabilityForPurchases(config)), { ticket: 4, sponsor: 3, underwriting: 5 });
+});
+
+test('raiseTicketAvailabilityForPurchases raises only the one option a specific run buys', () => {
+  const config = configWithTicketPurchases({ targetMode: 'specific', targetType: 'sponsor-ticket', targetIndex: 0, quantity: 1, paymentMix: { cash: 30 } }, { sponsors: 10 });
+  assert.deepEqual(availabilityOf(model.raiseTicketAvailabilityForPurchases(config)), { ticket: 100, sponsor: 33, underwriting: 5 });
+});
+
+test('raiseTicketAvailabilityForPurchases leaves the config alone when nothing would sell out', () => {
+  const enough = configWithTicketPurchases({ targetMode: 'mixed', quantity: 1, paymentMix: { check: 20 } }, { tickets: 10, sponsors: 10 });
+  assert.equal(model.raiseTicketAvailabilityForPurchases(enough), enough);
+
+  const tooMany = { targetMode: 'mixed', quantity: 10, paymentMix: { check: 74 } };
+  for (const off of [{ activityEnabled: false }, { pagesEnabled: false }]) {
+    const config = configWithTicketPurchases(tooMany, off);
+    assert.equal(model.raiseTicketAvailabilityForPurchases(config), config);
+  }
+  const purchasesOff = configWithTicketPurchases({ ...tooMany, enabled: false });
+  assert.equal(model.raiseTicketAvailabilityForPurchases(purchasesOff), purchasesOff);
+});
