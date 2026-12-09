@@ -53,7 +53,11 @@ function browserFallbackTimeoutMs(payload) {
     const t = 180 + (tpc * 35) + ((bc + mbc) * 6) + (ddc * 6);
     return Math.max(300, Math.min(1200, t)) * 1000;
   }
-  return 300 * 1000;
+  if (action === 'capture-session') {
+    return 360 * 1000;
+  }
+  // Headed 2FA login gives the user up to 5 min to enter the code; leave headroom after login.
+  return (payload.headed === true ? 420 : 300) * 1000;
 }
 
 function trimText(value, limit = 20000) {
@@ -75,12 +79,38 @@ function browserFallbackScriptPath() {
   return path.join(__dirname, '..', '..', 'browser-fallback.cjs');
 }
 
+const HEADED_2FA_HOSTS = new Set(['cboca.io', 'cbodev.bid']);
+
+function shouldLaunchHeaded(baseUrl, env = process.env, payload = null) {
+  if (payload && payload.action === 'capture-session') return true;
+  if (payload && payload.headed === true) return true;
+  if (payload && payload.headed === false) return false;
+  const explicit = env && env.MKEVENT_HEADED;
+  if (explicit !== undefined && explicit !== '') {
+    return explicit !== '0' && String(explicit).toLowerCase() !== 'false';
+  }
+  if (payload && payload.skipAdminLogin === true) return false;
+  try {
+    return HEADED_2FA_HOSTS.has(new URL(String(baseUrl || '')).hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+function getLogDir() {
+  try { return path.join(app.getPath('userData'), 'logs'); } catch (_) { return null; }
+}
+
+function getSessionDir() {
+  try { return path.join(app.getPath('userData'), 'sessions'); } catch (_) { return null; }
+}
+
 // Run browser-fallback.cjs as a Node script using the Electron binary (ELECTRON_RUN_AS_NODE).
 // `log` is the proxy file logger so browser_fallback_exit detail lands in the
 // debug report (parity with proxy-server.py).
 function makeRunBrowserFallback(log) {
-  return function runBrowserFallback(payload) {
-    return new Promise((resolve, reject) => {
+  return async function runBrowserFallback(payload, allowlist) {
+    const result = await new Promise((resolve, reject) => {
       const scriptPath = browserFallbackScriptPath();
       if (!fs.existsSync(scriptPath)) {
         reject(new Error(`Browser fallback script not found: ${scriptPath}`));
@@ -88,9 +118,14 @@ function makeRunBrowserFallback(log) {
       }
 
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      if (shouldLaunchHeaded(payload.baseUrl, process.env, payload)) env.MKEVENT_HEADED = '1';
+      else delete env.MKEVENT_HEADED;
       // Give the fallback a real, writable place for failure screenshots
       // instead of its hardcoded default.
-      try { env.MKEVENT_LOG_DIR = path.join(app.getPath('userData'), 'logs'); } catch (_) {}
+      const logDir = getLogDir();
+      if (logDir) env.MKEVENT_LOG_DIR = logDir;
+      const sessionDir = getSessionDir();
+      if (sessionDir) env.MKEVENT_SESSION_DIR = sessionDir;
       if (app.isPackaged) {
         env.PLAYWRIGHT_BROWSERS_PATH = path.join(process.resourcesPath, 'ms-playwright');
       }
@@ -138,13 +173,42 @@ function makeRunBrowserFallback(log) {
       child.stdin.write(JSON.stringify(payload));
       child.stdin.end();
     });
+
+    // After a 2FA browser create-event saves fresh session cookies, apply auction
+    // settings and ticket pages over HTTP so Playwright never duplicates them.
+    const needsHttpSetup = payload.action === 'create-event'
+      && result?.ok
+      && result?.eventId
+      && result.auctionSettings == null
+      && result.ticketPages == null
+      && (payload.auctionSettings?.enabled !== false || payload.ticketPages?.enabled);
+    if (needsHttpSetup) {
+      const setup = await adminHttp.httpApplyEventSetup(
+        {
+          ...payload,
+          eventId: result.eventId,
+          eventSlug: result.eventSlug || payload.event?.slug || '',
+        },
+        { allowlist, sessionDir: getSessionDir() },
+      );
+      return {
+        ...result,
+        auctionSettings: setup.auctionSettings,
+        ticketPages: setup.ticketPages,
+        publicUrl: setup.publicUrl || result.publicUrl,
+      };
+    }
+
+    return result;
   };
 }
 
 function makeRunHttpAdmin() {
   return async function runHttpAdmin(action, payload, allowlist) {
-    if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist });
-    if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist });
+    const sessionDir = getSessionDir();
+    if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist, sessionDir });
+    if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist, sessionDir });
+    if (action === 'post-create-activity-http') return adminHttp.httpApplyPostCreateActivity(payload, { allowlist, sessionDir });
     throw new Error(`Unknown HTTP admin action: ${action}`);
   };
 }
@@ -202,4 +266,4 @@ function getProxyState() {
   return proxyState;
 }
 
-module.exports = { getProxyState, startProxy, stopProxy };
+module.exports = { getProxyState, startProxy, stopProxy, shouldLaunchHeaded };

@@ -8,13 +8,46 @@
   root.CreationEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   const MODEL = (typeof window !== 'undefined' ? window : globalThis).EventModel;
-  const DEFAULT_EVENT_BIDDER_COUNT = 1;
-  const DEFAULT_EVENT_ITEM_COUNT = 7;
   const HOSTED_EVENT_ROUTE_CACHE_PREFIX = 'mkEvent.hostedEventCreateRoute.';
   const hostedEventRouteCache = new Map();
 
   function digitsOnly(value) {
     return String(value || '').replace(/\D/g, '');
+  }
+
+  function buildFallbackEventPayload(recipe) {
+    return {
+      slug: recipe.event.slug,
+      name: recipe.event.name,
+      startDate: recipe.event.startDate,
+      endDate: recipe.event.endDate,
+      onCallDate: recipe.event.onCallDate || recipe.event.endDate || recipe.event.startDate,
+      timezone: recipe.event.timezone,
+      contactFirstName: recipe.event.contactFirstName,
+      contactLastName: recipe.event.contactLastName,
+      contactEmail: recipe.event.contactEmail,
+      contactPhone: digitsOnly(recipe.event.contactPhone),
+    };
+  }
+
+  function logSectionResult(progress, tag, prefix, result, { logSkipped = false } = {}) {
+    if (!result) return;
+    const appliedCount = result.applied?.length || 0;
+    const skippedCount = result.skipped?.length || 0;
+    const warningCount = result.warnings?.length || 0;
+    progress.info(tag, `${prefix}: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
+    const labelFor = (e) => [e.section, e.setting, e.selector, e.formName, e.target, e.feature, e.bidder, e.item, e.name]
+      .filter(Boolean).join(' · ');
+    for (const w of result.warnings || []) {
+      const label = labelFor(w);
+      progress.warn(tag, `⚠ ${label}${label ? ': ' : ''}${w.message || 'unspecified warning'}`);
+    }
+    if (logSkipped) {
+      for (const s of result.skipped || []) {
+        const label = labelFor(s);
+        progress.info(tag, `↷ skipped ${label}${label ? ': ' : ''}${s.reason || ''}`);
+      }
+    }
   }
 
   function countCollection(value) {
@@ -232,7 +265,7 @@
       this.progress = progress;
     }
 
-    async create(config, recipe, originalError) {
+    async create(config, recipe, originalError, extraPayload = {}) {
       const missing = [];
       if (!config.api.adminEmail) missing.push('admin login email');
       if (!config.api.adminPassword) missing.push('admin password');
@@ -245,42 +278,24 @@
       }
 
       this.progress.info('event', `Browser fallback preflight OK: proxy=${config.api.proxyUrl}, browser=${config.api.browser}, target=${recipe.environment.baseUrl}`);
-      this.progress.info('event', `Hosted API create route is unavailable; switching to ${config.api.browser} admin UI fallback…`);
+      this.progress.info('event', extraPayload.headed
+        ? `Admin login requires 2FA; opening ${config.api.browser} so you can enter the code…`
+        : `Hosted API create route is unavailable; switching to ${config.api.browser} admin UI fallback…`);
       const fallbackResult = await MODEL.browserFallbackCreateEvent(config.api.proxyUrl, {
         baseUrl: recipe.environment.baseUrl,
         organizationId: recipe.environment.organizationId,
         browser: config.api.browser,
         adminEmail: config.api.adminEmail,
         adminPassword: config.api.adminPassword,
-        event: {
-          slug: recipe.event.slug,
-          name: recipe.event.name,
-          startDate: recipe.event.startDate,
-          endDate: recipe.event.endDate,
-          onCallDate: recipe.event.onCallDate || recipe.event.endDate || recipe.event.startDate,
-          timezone: recipe.event.timezone,
-          contactFirstName: recipe.event.contactFirstName,
-          contactLastName: recipe.event.contactLastName,
-          contactEmail: recipe.event.contactEmail,
-          contactPhone: digitsOnly(recipe.event.contactPhone),
-        },
+        event: buildFallbackEventPayload(recipe),
         auctionSettings: recipe.auctionSettings,
         ticketPages: recipe.ticketPages,
         postCreateActivity: recipe.postCreateActivity,
+        ...extraPayload,
       });
 
-      if (fallbackResult.auctionSettings) {
-        const appliedCount = fallbackResult.auctionSettings.applied?.length || 0;
-        const skippedCount = fallbackResult.auctionSettings.skipped?.length || 0;
-        const warningCount = fallbackResult.auctionSettings.warnings?.length || 0;
-        this.progress.info('settings', `Browser fallback auction settings: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
-      }
-      if (fallbackResult.ticketPages) {
-        const appliedCount = fallbackResult.ticketPages.applied?.length || 0;
-        const skippedCount = fallbackResult.ticketPages.skipped?.length || 0;
-        const warningCount = fallbackResult.ticketPages.warnings?.length || 0;
-        this.progress.info('ticket-pages', `Browser fallback ticket pages: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
-      }
+      logSectionResult(this.progress, 'settings', 'Browser fallback auction settings', fallbackResult.auctionSettings);
+      logSectionResult(this.progress, 'ticket-pages', 'Browser fallback ticket pages', fallbackResult.ticketPages);
       // The AJAX fallback returns eventId directly — use it.
       // Fall back to slug resolution only if the AJAX didn't return an ID.
       let eventId = fallbackResult.eventId;
@@ -308,6 +323,19 @@
       }
       return match;
     }
+  }
+
+  // ponytail: bulk POSTs run one DB insert per record on the server, and 1775
+  // bidders in one request blew past its 30s execution limit (cboca.io, 2026-09-11).
+  // Chunk and merge; raise BULK_CHUNK if the server gets faster.
+  const BULK_CHUNK = 200;
+  async function postInChunks(client, url, key, records) {
+    const merged = [];
+    for (let i = 0; i < records.length; i += BULK_CHUNK) {
+      const resp = await client.post(url, { [key]: records.slice(i, i + BULK_CHUNK) });
+      merged.push(...extractResourceItems(resp));
+    }
+    return { data: merged };
   }
 
   function extractResourceItems(response) {
@@ -350,16 +378,24 @@
   }
 
   async function tryHttpCreate(config, recipe, progress) {
-    if (recipe.auctionSettings?.enabled || recipe.ticketPages?.enabled) return null; // browser bundles those
     if (!config.api.adminEmail || !config.api.adminPassword) return null;
     progress.info('event', 'Trying HTTP admin create (no browser)…');
     const r = await MODEL.httpCreateEvent(config.api.proxyUrl, {
       baseUrl: recipe.environment.baseUrl, organizationId: recipe.environment.organizationId,
       adminEmail: config.api.adminEmail, adminPassword: config.api.adminPassword,
-      event: { slug: recipe.event.slug, name: recipe.event.name, startDate: recipe.event.startDate, endDate: recipe.event.endDate, onCallDate: recipe.event.onCallDate || recipe.event.endDate || recipe.event.startDate, timezone: recipe.event.timezone, contactFirstName: recipe.event.contactFirstName, contactLastName: recipe.event.contactLastName, contactEmail: recipe.event.contactEmail, contactPhone: digitsOnly(recipe.event.contactPhone) },
+      event: buildFallbackEventPayload(recipe),
+      auctionSettings: recipe.auctionSettings,
+      ticketPages: recipe.ticketPages,
     });
+    logSectionResult(progress, 'settings', 'HTTP admin auction settings', r.auctionSettings);
+    logSectionResult(progress, 'ticket-pages', 'HTTP admin ticket pages', r.ticketPages);
     progress.ok('event', `HTTP admin created event.id=${r.eventId}, keyword=${recipe.event.slug}`);
-    return { created: r, id: r.eventId, adminUrl: r.adminUrl, publicUrl: MODEL.buildPublicEventUrl(recipe.environment.baseUrl, recipe.event.slug) };
+    return {
+      created: r,
+      id: r.eventId,
+      adminUrl: r.adminUrl,
+      publicUrl: r.publicUrl || MODEL.buildPublicEventUrl(recipe.environment.baseUrl, recipe.event.slug),
+    };
   }
 
   function extractCreatedResourceId(response) {
@@ -429,41 +465,12 @@
     return buildCreatedTypedItems(recipe, exactItemResults, createdItemsByNumber, 'bulkDonationItems', 'exactDonationItems');
   }
 
-  class BrowserPostItemConfigAdapter {
-    constructor(progress) {
-      this.progress = progress;
-    }
-
-    async apply(config, recipe, eventId, createdQuantityItems, createdDonationItems) {
-      const fallbackResult = await MODEL.browserFallbackApplyPostItemConfig(config.api.proxyUrl, {
-        baseUrl: recipe.environment.baseUrl,
-        organizationId: recipe.environment.organizationId,
-        browser: config.api.browser,
-        adminEmail: config.api.adminEmail,
-        adminPassword: config.api.adminPassword,
-        eventId,
-        quantityItems: createdQuantityItems,
-        donationItems: createdDonationItems,
-        ticketPages: recipe.ticketPages,
-      });
-
-      const result = fallbackResult.postItemConfig || fallbackResult;
-      const appliedCount = result.applied?.length || 0;
-      const skippedCount = result.skipped?.length || 0;
-      const warningCount = result.warnings?.length || 0;
-      this.progress.info('ticket-pages', `Browser post-item ticket-page item config: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
-      const pciLabel = (e) => [e.section, e.formName, e.target, e.feature, e.name].filter(Boolean).join(' · ');
-      (result.warnings || []).forEach((w) => this.progress.warn('ticket-pages', `⚠ ${pciLabel(w)}${pciLabel(w) ? ': ' : ''}${w.message || 'unspecified warning'}`));
-      return result;
-    }
-  }
-
   class BrowserPostCreateActivityAdapter {
     constructor(progress) {
       this.progress = progress;
     }
 
-    async apply(config, recipe, eventId, bidders, items) {
+    async apply(config, recipe, eventId, bidders, items, extraPayload = {}) {
       const fallbackResult = await MODEL.browserFallbackApplyPostCreateActivity(config.api.proxyUrl, {
         baseUrl: recipe.environment.baseUrl,
         organizationId: recipe.environment.organizationId,
@@ -476,16 +483,11 @@
         postCreateActivity: recipe.postCreateActivity,
         bidders,
         items,
+        ...extraPayload,
       });
 
       const result = fallbackResult.postCreateActivity || fallbackResult;
-      const appliedCount = result.applied?.length || 0;
-      const skippedCount = result.skipped?.length || 0;
-      const warningCount = result.warnings?.length || 0;
-      this.progress.info('post-create', `Browser post-create activity: ${appliedCount} applied, ${skippedCount} skipped, ${warningCount} warnings.`);
-      const pcaLabel = (e) => [e.section, e.formName, e.target, e.bidder, e.item, e.name].filter(Boolean).join(' · ');
-      (result.warnings || []).forEach((w) => this.progress.warn('post-create', `⚠ ${pcaLabel(w)}${pcaLabel(w) ? ': ' : ''}${w.message || 'unspecified warning'}`));
-      (result.skipped || []).forEach((s) => this.progress.info('post-create', `↷ skipped ${pcaLabel(s)}${pcaLabel(s) ? ': ' : ''}${s.reason || ''}`));
+      logSectionResult(this.progress, 'post-create', 'Browser post-create activity', result, { logSkipped: true });
       return result;
     }
   }
@@ -501,7 +503,7 @@
     async createBulk(eventId, bidders) {
       const count = bidders.length;
       this.progress.run('bidders', `Creating ${count} bulk bidders…`);
-      const created = await this.client.post(`/events/${eventId}/bidders/bulk`, { bidders });
+      const created = await postInChunks(this.client, `/events/${eventId}/bidders/bulk`, 'bidders', bidders);
       this.progress.ok('bidders', `${count} bulk bidders created`);
       return created;
     }
@@ -549,7 +551,7 @@
     async createBulk(eventId, items) {
       const count = items.length;
       this.progress.run('items', `Creating ${count} bulk items…`);
-      const created = await this.client.post(`/events/${eventId}/items/bulk`, { items });
+      const created = await postInChunks(this.client, `/events/${eventId}/items/bulk`, 'items', items);
       this.progress.ok('items', `${count} bulk items created`);
       return created;
     }
@@ -624,7 +626,25 @@
       // Don't fall back (and risk a duplicate event) when the create POST may have
       // succeeded server-side but we couldn't read the new id back.
       if (httpErr.eventLikelyCreated) throw httpErr;
-      progress.info('event', `HTTP admin create failed (${httpErr.message}); using browser/API path…`);
+      if (httpErr.requires2FA) {
+        progress.info('event', `Admin login requires 2FA; opening ${config.api.browser} so you can enter the code (window closes automatically once verified)…`);
+        await MODEL.browserFallbackCaptureSession(config.api.proxyUrl, {
+          baseUrl: recipe.environment.baseUrl,
+          organizationId: recipe.environment.organizationId,
+          browser: config.api.browser,
+          adminEmail: config.api.adminEmail,
+          adminPassword: config.api.adminPassword,
+          headed: true,
+        });
+        progress.info('event', '2FA verified — continuing event creation over HTTP…');
+        try { eventCreation = await tryHttpCreate(config, recipe, progress); }
+        catch (retryErr) {
+          if (retryErr.eventLikelyCreated) throw retryErr;
+          progress.info('event', `HTTP admin create failed after 2FA (${retryErr.message}); using browser/API path…`);
+        }
+      } else {
+        progress.info('event', `HTTP admin create failed (${httpErr.message}); using browser/API path…`);
+      }
     }
     if (!eventCreation) {
       const hostedRouteKnownUnavailable = getHostedEventRouteStatus(recipe) === 'unavailable';
@@ -658,61 +678,76 @@
     const { created: eventResponse, id: eventId } = eventCreation;
     progress.progress(25);
 
-    // 2. Create bidders — reuse the records the create endpoints return rather
-    //    than re-fetching the full list (the GET /bidders list call is slow and
-    //    routes through the single-threaded proxy; the bulk POST already returns
-    //    the created records with id/bidder_number).
+    // 2 & 3. Create bidders and items concurrently — they hit independent V4
+    //        collections and write separate result arrays. Reuse create
+    //        responses rather than re-fetching full lists.
     const bulkBidderRecords = recipe.bidders.bulk?.records || [];
     const exactBidderRecords = recipe.bidders.exact?.records || [];
-    let createdBidders = [];
-    if (bulkBidderRecords.length > 0) {
-      const bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords);
-      createdBidders = createdBidders.concat(extractResourceItems(bulkResp));
-    }
-    for (let index = 0; index < exactBidderRecords.length; index += 1) {
-      const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
-      const record = extractCreatedRecord(oneResp);
-      if (record) createdBidders.push(record);
-    }
-    if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
-      progress.info('bidders', 'No bidders to create');
-    }
-    progress.progress(55);
-
-    // 3. Create items — same reuse strategy. exactItemResults keeps per-index
-    //    responses (used to resolve quantity/donation item ids for attachment).
     const bulkItemRecords = recipe.items.bulk?.records || [];
     const exactItemRecords = recipe.items.exact?.records || [];
-    let createdItems = [];
-    if (bulkItemRecords.length > 0) {
-      let bulkResp;
-      try {
-        bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
-      } catch (err) {
-        if (!isItemNumberCollision(err)) throw err;
-        // Pre-seeded items (browser-fallback-created events) occupy our
-        // numbers — renumber past the highest existing one and retry once.
-        const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
-        const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
-        const minPosted = bulkItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
-        const offset = maxExisting + 1 - minPosted;
-        if (offset <= 0) throw err; // collision isn't from pre-existing numbers — don't loop
-        progress.warn('items', `Item numbers collide with ${existing.length} pre-existing item(s) — renumbering bulk items to start at ${minPosted + offset} and retrying…`);
-        shiftBulkItemNumbers(recipe, offset);
-        bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+
+    let completedSeedGroups = 0;
+    const markSeedGroupDone = () => {
+      completedSeedGroups += 1;
+      progress.progress(completedSeedGroups === 1 ? 55 : 80);
+    };
+
+    const seedBidders = async () => {
+      let seeded = [];
+      if (bulkBidderRecords.length > 0) {
+        const bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords);
+        seeded = seeded.concat(extractResourceItems(bulkResp));
       }
-      createdItems = createdItems.concat(extractResourceItems(bulkResp));
-    }
-    const exactItemResults = [];
-    for (let index = 0; index < exactItemRecords.length; index += 1) {
-      exactItemResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
-      const record = extractCreatedRecord(exactItemResults[index]);
-      if (record) createdItems.push(record);
-    }
-    if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
-      progress.info('items', 'No items to create');
-    }
-    progress.progress(80);
+      for (let index = 0; index < exactBidderRecords.length; index += 1) {
+        const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
+        const record = extractCreatedRecord(oneResp);
+        if (record) seeded.push(record);
+      }
+      if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
+        progress.info('bidders', 'No bidders to create');
+      }
+      markSeedGroupDone();
+      return seeded;
+    };
+
+    const seedItems = async () => {
+      let seeded = [];
+      if (bulkItemRecords.length > 0) {
+        let bulkResp;
+        try {
+          bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+        } catch (err) {
+          if (!isItemNumberCollision(err)) throw err;
+          // Pre-seeded items (browser-fallback-created events) occupy our
+          // numbers — renumber past the highest existing one and retry once.
+          const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+          const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
+          const minPosted = bulkItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
+          const offset = maxExisting + 1 - minPosted;
+          if (offset <= 0) throw err; // collision isn't from pre-existing numbers — don't loop
+          progress.warn('items', `Item numbers collide with ${existing.length} pre-existing item(s) — renumbering bulk items to start at ${minPosted + offset} and retrying…`);
+          shiftBulkItemNumbers(recipe, offset);
+          bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords);
+        }
+        seeded = seeded.concat(extractResourceItems(bulkResp));
+      }
+      const exactResults = [];
+      for (let index = 0; index < exactItemRecords.length; index += 1) {
+        exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
+        const record = extractCreatedRecord(exactResults[index]);
+        if (record) seeded.push(record);
+      }
+      if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
+        progress.info('items', 'No items to create');
+      }
+      markSeedGroupDone();
+      return { createdItems: seeded, exactItemResults: exactResults };
+    };
+
+    const [createdBidders, { createdItems, exactItemResults }] = await Promise.all([
+      seedBidders(),
+      seedItems(),
+    ]);
 
     // Map created items by their item_number for ticket-page quantity/donation
     // attachment. Bulk-created records carry item_number; exact ids come from
@@ -736,21 +771,13 @@
         progress.warn('ticket-pages', 'Skipping ticket-page item config because admin credentials are missing in Settings.');
       } else {
         progress.run('ticket-pages', 'Applying ticket-page item attachments and quantity tiers…');
-        try {
-          const httpResult = await MODEL.httpApplyPostItemConfig(config.api.proxyUrl, {
-            baseUrl: recipe.environment.baseUrl, organizationId: recipe.environment.organizationId,
-            adminEmail: config.api.adminEmail, adminPassword: config.api.adminPassword,
-            eventId, quantityItems: createdQuantityItems, donationItems: createdDonationItems, ticketPages: recipe.ticketPages,
-          });
-          // Surface the same applied/skipped/warnings summary the browser adapter logs.
-          const pci = httpResult?.postItemConfig || {};
-          progress.info('ticket-pages', `HTTP post-item ticket-page item config: ${pci.applied?.length || 0} applied, ${pci.skipped?.length || 0} skipped, ${pci.warnings?.length || 0} warnings.`);
-          const pciLabel = (e) => [e.section, e.formName, e.target, e.feature, e.name].filter(Boolean).join(' · ');
-          (pci.warnings || []).forEach((w) => progress.warn('ticket-pages', `⚠ ${pciLabel(w)}${pciLabel(w) ? ': ' : ''}${w.message || 'unspecified warning'}`));
-        } catch (httpErr) {
-          progress.info('ticket-pages', `HTTP post-item config failed (${httpErr.message}); using browser fallback…`);
-          await new BrowserPostItemConfigAdapter(progress).apply(config, recipe, eventId, createdQuantityItems, createdDonationItems);
-        }
+        const httpResult = await MODEL.httpApplyPostItemConfig(config.api.proxyUrl, {
+          baseUrl: recipe.environment.baseUrl, organizationId: recipe.environment.organizationId,
+          adminEmail: config.api.adminEmail, adminPassword: config.api.adminPassword,
+          eventId, quantityItems: createdQuantityItems, donationItems: createdDonationItems, ticketPages: recipe.ticketPages,
+        });
+        const pci = httpResult?.postItemConfig || {};
+        logSectionResult(progress, 'ticket-pages', 'HTTP post-item ticket-page item config', pci);
       }
     }
 
@@ -790,7 +817,68 @@
         progress.warn('post-create', 'Skipping post-create activity because admin credentials are missing in Settings.');
       } else {
         progress.run('post-create', 'Applying post-create activity…');
-        await new BrowserPostCreateActivityAdapter(progress).apply(config, recipe, eventId, createdBidders, createdItems);
+        const httpResult = await MODEL.httpApplyPostCreateActivity(config.api.proxyUrl, {
+          baseUrl: recipe.environment.baseUrl,
+          organizationId: recipe.environment.organizationId,
+          adminEmail: config.api.adminEmail,
+          adminPassword: config.api.adminPassword,
+          eventId,
+          eventSlug: recipe.event.slug,
+          ticketPages: recipe.ticketPages,
+          postCreateActivity: recipe.postCreateActivity,
+          bidders: createdBidders,
+          items: createdItems,
+        });
+        const httpPca = httpResult?.postCreateActivity || {};
+        logSectionResult(progress, 'post-create', 'HTTP post-create activity', httpPca, { logSkipped: true });
+
+        const retryCc = httpPca?.browserRetryTicketPurchases;
+        if (retryCc && retryCc.count > 0) {
+          progress.info(
+            'post-create',
+            `Handing ${retryCc.count} credit-card ticket purchase(s) to browser checkout${retryCc.requiresInteractiveRecaptcha ? ' (headed for reCAPTCHA)' : ''}…`,
+          );
+          const scopedRecipe = {
+            ...recipe,
+            postCreateActivity: {
+              ...recipe.postCreateActivity,
+              enabled: true,
+              ticketPurchases: {
+                ...(recipe.postCreateActivity?.ticketPurchases || {}),
+                enabled: true,
+                purchaseCount: retryCc.count,
+                donationPurchaseCount: retryCc.donationCount || 0,
+                addDonation: (retryCc.donationCount || 0) > 0,
+                donationAmount: retryCc.donationAmount ?? recipe.postCreateActivity?.ticketPurchases?.donationAmount ?? 0,
+                paymentMethod: 'credit_card',
+                paymentMix: {
+                  credit_card: retryCc.count,
+                  check: 0,
+                  cash: 0,
+                  invoice: 0,
+                },
+              },
+              auctionActivity: { enabled: false },
+              donationActivity: { enabled: false },
+              butlerCheckouts: { enabled: false },
+            },
+          };
+          await new BrowserPostCreateActivityAdapter(progress).apply(
+            config,
+            scopedRecipe,
+            eventId,
+            [],
+            [],
+            {
+              skipAdminLogin: true,
+              skipDirectStripe: true,
+              publicTicketUrl: retryCc.publicUrl || '',
+              headed: Boolean(retryCc.requiresInteractiveRecaptcha),
+              requiresInteractiveRecaptcha: Boolean(retryCc.requiresInteractiveRecaptcha),
+              purchaseOrdinals: retryCc.ordinals || null,
+            },
+          );
+        }
       }
     }
 

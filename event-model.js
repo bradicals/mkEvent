@@ -73,6 +73,7 @@
     dev2: Object.freeze({ label: 'Dev 2', baseUrl: 'https://cbodev2.com' }),
     dev3: Object.freeze({ label: 'Dev 3', baseUrl: 'https://cbodev3.com' }),
     dev4: Object.freeze({ label: 'Dev 4', baseUrl: 'https://cbodev4.com' }),
+    canada: Object.freeze({ label: 'Canada', baseUrl: 'https://cboca.io' }),
   });
 
   function trimTrailingSlash(value) {
@@ -647,10 +648,27 @@
       };
     });
 
+    // Ticket 7720 follow-up: expand pageCount into clones of the template page
+    // so QA can reproduce many-page events (e.g. 17 pages breaking manage_tickets).
+    // The UI only writes back pages[0], so expanding here re-propagates template edits.
+    const rawPageCount = base.pageCount == null || base.pageCount === ''
+      ? pages.length
+      : Math.round(Number(base.pageCount));
+    const pageCount = Math.min(30, Math.max(1, Number.isFinite(rawPageCount) ? rawPageCount : 1));
+    while (pages.length < pageCount) {
+      const clone = JSON.parse(JSON.stringify(pages[0]));
+      const suffix = String(pages.length + 1);
+      clone.formName = clampString(clone.formName, 20 - suffix.length) + suffix;
+      clone.displayName = `${clampString(clone.displayName, 79 - suffix.length)} ${suffix}`;
+      pages.push(clone);
+    }
+    if (pages.length > pageCount) pages.length = pageCount;
+
     return {
       enabled,
       preset,
       useFaker: Boolean(base.useFaker || defaults.useFaker),
+      pageCount,
       pages,
     };
   }
@@ -831,6 +849,52 @@
       auctionActivity: normalizeAuctionActivity(base.auctionActivity),
       donationActivity: normalizeDonationActivity(base.donationActivity),
       butlerCheckouts: normalizeButlerCheckouts(base.butlerCheckouts),
+    };
+  }
+
+  // Seeded ticket purchases must not sell a ticket or sponsorship out part-way through the run
+  // (the rest then fail with no "Add" control on the public page). Where they need more than an
+  // option's Availability, raise it to the need plus 10%. Returns the same config when nothing
+  // changes. Purchases are dealt out exactly as browser-fallback.cjs's
+  // resolvePostCreatePurchaseTargetForOrdinal does: tickets first, then sponsors, in turn.
+  function raiseTicketAvailabilityForPurchases(config) {
+    const ticketPages = normalizeTicketPages(config?.ticketPages);
+    const activity = normalizePostCreateActivity(config?.postCreateActivity, ticketPages);
+    const purchases = activity.ticketPurchases;
+    const page = ticketPages.pages[purchases.pageIndex];
+    if (!ticketPages.enabled || !activity.enabled || !purchases.enabled || !page) return config;
+
+    const options = [
+      ...page.individualTickets.map((_, index) => ({ list: 'individualTickets', type: 'individual-ticket', index })),
+      ...page.sponsors.map((_, index) => ({ list: 'sponsors', type: 'sponsor-ticket', index })),
+    ];
+    if (options.length === 0) return config;
+    const needed = options.map(() => 0);
+    if (purchases.targetMode === 'mixed') {
+      for (let ordinal = 0; ordinal < purchases.purchaseCount; ordinal += 1) {
+        needed[ordinal % options.length] += purchases.quantity;
+      }
+    } else {
+      const chosen = options.findIndex((option) => option.type === purchases.targetType && option.index === purchases.targetIndex);
+      if (chosen >= 0) needed[chosen] = purchases.purchaseCount * purchases.quantity;
+    }
+
+    const lists = { individualTickets: [...page.individualTickets], sponsors: [...page.sponsors] };
+    let raised = false;
+    options.forEach((option, at) => {
+      const record = lists[option.list][option.index];
+      if (needed[at] <= (Number(record.availability) || 0)) return;
+      // Whole-number maths: 370 * 1.1 is 407.00000000000006 and would round up to 408.
+      lists[option.list][option.index] = { ...record, availability: needed[at] + Math.ceil(needed[at] / 10) };
+      raised = true;
+    });
+    if (!raised) return config;
+    return {
+      ...config,
+      ticketPages: {
+        ...ticketPages,
+        pages: ticketPages.pages.map((existing, index) => (index === purchases.pageIndex ? { ...existing, ...lists } : existing)),
+      },
     };
   }
 
@@ -1219,6 +1283,8 @@
     ticketPages.pages = prunedTicketPages;
     ticketPages.itemSelectionDrops = itemSelectionDrops;
     const postCreateActivity = normalizePostCreateActivity(config.postCreateActivity, ticketPages);
+    const raised = raiseTicketAvailabilityForPurchases({ ticketPages, postCreateActivity });
+    if (raised?.ticketPages?.pages) ticketPages.pages = raised.ticketPages.pages;
     const envKey = ENVIRONMENTS[config.api.env] ? config.api.env : 'stage';
     const envPreset = ENVIRONMENTS[envKey];
     const baseUrl = envPreset.baseUrl;
@@ -1751,8 +1817,8 @@
     return `${base}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
   }
 
-  async function browserFallbackCreateEvent(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/create-event'), {
+  async function postFallbackTool(proxyUrl, path, payload, errorPrefix, { carryEventLikelyCreated = false } = {}) {
+    const response = await fetch(proxyToolUrl(proxyUrl, path), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
@@ -1763,82 +1829,29 @@
       data = await response.json();
     } catch (_) {
       const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback failed with HTTP ${response.status}`);
+      throw new Error(text || `${errorPrefix} failed with HTTP ${response.status}`);
     }
 
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback failed with HTTP ${response.status}`);
-  }
-
-  async function browserFallbackApplyPostItemConfig(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-item-config'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-    });
-
-    let data;
-    try {
-      data = await response.json();
-    } catch (_) {
-      const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback post-item config failed with HTTP ${response.status}`);
-    }
-
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback post-item config failed with HTTP ${response.status}`);
-  }
-
-  async function httpCreateEvent(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/create-event-http'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
-    });
-    let data;
-    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP create failed with HTTP ${response.status}`); }
     if (response.ok && data?.ok) return data;
-    const err = new Error(data?.message || data?.error || `HTTP create failed with HTTP ${response.status}`);
-    // Re-attach the duplicate-event guard flag carried through the JSON envelope.
-    if (data?.eventLikelyCreated) err.eventLikelyCreated = true;
+
+    const err = new Error(data?.message || data?.error || `${errorPrefix} failed with HTTP ${response.status}`);
+    if (carryEventLikelyCreated && data?.eventLikelyCreated) err.eventLikelyCreated = true;
+    if (data?.requires2FA) err.requires2FA = true;
     throw err;
   }
 
-  async function httpApplyPostItemConfig(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-item-config-http'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
-    });
-    let data;
-    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP post-item config failed with HTTP ${response.status}`); }
-    if (response.ok && data?.ok) return data;
-    throw new Error(data?.message || data?.error || `HTTP post-item config failed with HTTP ${response.status}`);
-  }
-
-  async function browserFallbackApplyPostCreateActivity(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-create-activity'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-    });
-
-    let data;
-    try {
-      data = await response.json();
-    } catch (_) {
-      const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback post-create activity failed with HTTP ${response.status}`);
-    }
-
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback post-create activity failed with HTTP ${response.status}`);
-  }
+  const browserFallbackCaptureSession = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/capture-session', payload, 'Browser 2FA login');
+  const browserFallbackCreateEvent = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event', payload, 'Browser fallback');
+  const httpCreateEvent = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event-http', payload, 'HTTP create', { carryEventLikelyCreated: true });
+  const httpApplyPostItemConfig = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config');
+  const httpApplyPostCreateActivity = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity-http', payload, 'HTTP post-create activity');
+  const browserFallbackApplyPostCreateActivity = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity', payload, 'Browser fallback post-create activity');
 
   return {
     DEFAULT_CONFIG,
@@ -1852,11 +1865,12 @@
     RECIPE_VERSION,
     apiBaseUrlFrom,
     apiProxyCall,
-    browserFallbackApplyPostItemConfig,
+    browserFallbackCaptureSession,
     browserFallbackApplyPostCreateActivity,
     browserFallbackCreateEvent,
     httpCreateEvent,
     httpApplyPostItemConfig,
+    httpApplyPostCreateActivity,
     buildPublicEventUrl,
     buildRecipe,
     environmentPatch,
@@ -1878,6 +1892,7 @@
     pruneTicketPageItemSelections,
     findUnsupportedTicketPurchasePayments,
     proxyToolUrl,
+    raiseTicketAvailabilityForPurchases,
     randomEventName,
     resolveTicketPurchasePaymentSupport,
     serializeQuantityTiers,

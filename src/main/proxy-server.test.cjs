@@ -38,10 +38,10 @@ async function withUpstream(handler, run) {
   }
 }
 
-test('default allowlist contains the six ClickBid hosts', () => {
+test('default allowlist contains the seven ClickBid hosts', () => {
   assert.deepStrictEqual(
     [...TRUSTED_CLICKBID_HOSTS].sort(),
-    ['cbo.bid', 'cbodev.bid', 'cbodev2.com', 'cbodev3.com', 'cbodev4.com', 'cbotriage.bid'],
+    ['cbo.bid', 'cboca.io', 'cbodev.bid', 'cbodev2.com', 'cbodev3.com', 'cbodev4.com', 'cbotriage.bid'],
   );
 });
 
@@ -339,5 +339,76 @@ test('POST /fallback/post-item-config-http returns 400 when required field is mi
     const json = await res.json();
     assert.strictEqual(res.status, 400);
     assert.ok(json.message.includes('Missing'));
+  });
+});
+
+test('POST /fallback/post-create-activity-http dispatches to runHttpAdmin and validates eventSlug', async () => {
+  const stub = async (action, payload) => ({ ok: true, action, eventId: payload.eventId, eventSlug: payload.eventSlug, postCreateActivity: { applied: [], skipped: [], warnings: [] } });
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const okRes = await fetch(`${proxyBase}/fallback/post-create-activity-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2518',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591', eventSlug: 'qaev',
+      }),
+    });
+    const okJson = await okRes.json();
+    assert.strictEqual(okRes.status, 200);
+    assert.strictEqual(okJson.action, 'post-create-activity-http');
+    assert.strictEqual(okJson.eventSlug, 'qaev');
+
+    const badRes = await fetch(`${proxyBase}/fallback/post-create-activity-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2518',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591',
+      }),
+    });
+    assert.strictEqual(badRes.status, 400);
+  });
+});
+
+test('POST /fallback/create-event-http carries requires2FA through the error envelope', async () => {
+  const stub = async () => {
+    const err = new Error('Admin login requires 2FA verification.');
+    err.requires2FA = true;
+    throw err;
+  };
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const res = await fetch(`${proxyBase}/fallback/create-event-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2745',
+        adminEmail: 'a', adminPassword: 'p', event: { slug: 'dev2fa' },
+      }),
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 502);
+    assert.strictEqual(json.requires2FA, true);
+  });
+});
+
+test('POST /fallback/capture-session dispatches to runBrowserFallback without requiring event payload', async () => {
+  let captured = null;
+  const stub = async (payload) => {
+    captured = payload;
+    return { ok: true, sessionSaved: true };
+  };
+  await withProxy({ runBrowserFallback: stub }, async (proxyBase) => {
+    const res = await fetch(`${proxyBase}/fallback/capture-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2745', browser: 'chromium',
+        adminEmail: 'a', adminPassword: 'p', headed: true,
+      }),
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(json.sessionSaved, true);
+    assert.strictEqual(captured.action, 'capture-session');
   });
 });

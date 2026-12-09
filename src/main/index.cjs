@@ -48,7 +48,6 @@ ipcMain.on('secure-settings:save', (event, json) => {
 
 // Custom titlebar (frameless window): the renderer draws its own
 // minimize/maximize/close buttons and drives them over IPC.
-Menu.setApplicationMenu(null);
 
 ipcMain.on('window:minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
 ipcMain.on('window:maximize-toggle', (event) => {
@@ -153,6 +152,7 @@ async function startProxyWithRetry() {
 }
 
 async function boot() {
+  Menu.setApplicationMenu(null);
   if (app.isPackaged) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(process.resourcesPath, 'ms-playwright');
   }

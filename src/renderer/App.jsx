@@ -131,7 +131,20 @@ function savePresetLibrary(presets) {
 }
 
 function useConfig() {
-  const [cfg, setCfg] = useState(loadInitialConfig);
+  const [cfg, setCfgRaw] = useState(() => EVENT_MODEL.raiseTicketAvailabilityForPurchases(loadInitialConfig()));
+  // Every config change passes through here, so a ticket or sponsorship limit that the seeded
+  // purchases would exceed is raised in the form straight away. raiseTicketLimits: false is for
+  // an Availability field mid-typing, where a raise would move the number under the cursor; that
+  // field raises when it loses focus instead.
+  const setCfg = (update, { raiseTicketLimits = true } = {}) => setCfgRaw((current) => {
+    const next = typeof update === 'function' ? update(current) : update;
+    if (!raiseTicketLimits) return next;
+    // Only re-normalize ticket limits when ticket pages or activity actually changed (not on every unrelated keystroke).
+    if (next.ticketPages === current.ticketPages && next.postCreateActivity === current.postCreateActivity) {
+      return next;
+    }
+    return EVENT_MODEL.raiseTicketAvailabilityForPurchases(next);
+  });
 
   // Save whenever api settings change
   useEffect(() => saveLocalSettings(cfg), [cfg.api]);
@@ -163,7 +176,7 @@ function useConfig() {
   const loadApiProfile = (profileId) => setCfg(current => EVENT_MODEL.applyApiProfile(current, profileId));
   const deleteApiProfile = (profileId) => setCfg(current => EVENT_MODEL.deleteApiProfile(current, profileId));
 
-  const setSection = (key) => (patch) => setCfg(c => ({ ...c, [key]: { ...c[key], ...patch } }));
+  const setSection = (key) => (patch, options) => setCfg(c => ({ ...c, [key]: { ...c[key], ...patch } }), options);
   return [cfg, setSection, setCfg, switchEnv, saveApiProfile, loadApiProfile, deleteApiProfile];
 }
 
@@ -177,14 +190,28 @@ function TitleBar() {
     <div className="titlebar">
       <div className="titlebar-title">mkEvent</div>
       <div className="titlebar-controls">
-        <button className="titlebar-btn" onClick={() => controls.minimize()} aria-label="Minimize">
-          <span className="mdl2">{'\uE921'}</span>
+        <button type="button" className="titlebar-btn" onClick={() => controls.minimize()} aria-label="Minimize">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" strokeWidth="1.1" />
+          </svg>
         </button>
-        <button className="titlebar-btn" onClick={() => controls.maximizeToggle()} aria-label={maximized ? 'Restore' : 'Maximize'}>
-          <span className="mdl2">{maximized ? '\uE923' : '\uE922'}</span>
+        <button type="button" className="titlebar-btn" onClick={() => controls.maximizeToggle()} aria-label={maximized ? 'Restore' : 'Maximize'}>
+          {maximized ? (
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <rect x="1.5" y="3" width="5.5" height="5.5" fill="none" stroke="currentColor" strokeWidth="1.1" />
+              <path d="M3 3V1.5h5.5V7H7" fill="none" stroke="currentColor" strokeWidth="1.1" />
+            </svg>
+          ) : (
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.1" />
+            </svg>
+          )}
         </button>
-        <button className="titlebar-btn titlebar-close" onClick={() => controls.close()} aria-label="Close">
-          <span className="mdl2">{'\uE8BB'}</span>
+        <button type="button" className="titlebar-btn titlebar-close" onClick={() => controls.close()} aria-label="Close">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <line x1="1.5" y1="1.5" x2="8.5" y2="8.5" stroke="currentColor" strokeWidth="1.2" />
+            <line x1="8.5" y1="1.5" x2="1.5" y2="8.5" stroke="currentColor" strokeWidth="1.2" />
+          </svg>
         </button>
       </div>
     </div>

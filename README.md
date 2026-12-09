@@ -184,6 +184,7 @@ Trusted environments are hardcoded in the proxy/model:
 - `dev2` -> `https://cbodev2.com`
 - `dev3` -> `https://cbodev3.com`
 - `dev4` -> `https://cbodev4.com`
+- `canada` -> `https://cboca.io`
 
 `stage` uses browser/admin event creation directly. mkEvent skips the org-scoped hosted API create probe there because that route is not available in the deployed environment.
 

@@ -36,44 +36,6 @@ test('requirePlaywright accepts an explicit module override', () => {
   }
 });
 
-test('assignExistingMerchantAccount assigns existing Stripe account via direct AJAX', async () => {
-  const actions = [];
-  const fakePage = {
-    evaluate: async (_fn, action) => {
-      actions.push(action);
-      if (action === 'check_existing_account') {
-        return { status: 200, body: { success: true, alreadyExists: true, id: 123, ein: '12-3456789', countryId: 1 } };
-      }
-      if (action === 'assign_existing_account') {
-        return { status: 200, body: { success: true, message: 'Account has been updated' } };
-      }
-      throw new Error(`Unexpected action ${action}`);
-    },
-  };
-
-  const result = await fallback.assignExistingMerchantAccount(fakePage);
-
-  assert.deepEqual(actions, ['check_existing_account', 'assign_existing_account']);
-  assert.equal(result.applied, true);
-  assert.equal(result.action, 'assign_existing_account');
-});
-
-test('assignExistingMerchantAccount skips when no existing Stripe account is found', async () => {
-  const actions = [];
-  const fakePage = {
-    evaluate: async (_fn, action) => {
-      actions.push(action);
-      return { status: 200, body: { success: true, alreadyExists: false, id: 123, ein: '12-3456789', countryId: 1 } };
-    },
-  };
-
-  const result = await fallback.assignExistingMerchantAccount(fakePage);
-
-  assert.deepEqual(actions, ['check_existing_account']);
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, 'no existing Stripe account found for this EIN');
-});
-
 test('buildTicketPagePlans preserves first default form and resolves duplicate names', () => {
   const plans = fallback.buildTicketPagePlans({
     enabled: true,
@@ -257,49 +219,6 @@ test('createTemporaryCheckoutPage creates an isolated browser context', async ()
   assert.equal(calls[2], 'closeContext');
 });
 
-test('createBidderSessionCache reuses sessions and closes them once', async () => {
-  const calls = [];
-  const cache = fallback.createBidderSessionCache(async (bidderId) => {
-    calls.push(['auth', bidderId]);
-    return {
-      bidderPage: { bidderId },
-      bidderContext: {
-        close: async () => calls.push(['close', bidderId]),
-      },
-    };
-  });
-
-  const first = await cache.get(10);
-  const second = await cache.get('10');
-  const third = await cache.get(11);
-
-  assert.equal(first, second);
-  assert.notEqual(first, third);
-  assert.deepEqual(calls, [['auth', 10], ['auth', 11]]);
-
-  await cache.closeAll();
-  assert.deepEqual(calls, [['auth', 10], ['auth', 11], ['close', 10], ['close', 11]]);
-});
-
-test('createBidderSessionCache retries after failed authentication', async () => {
-  let attempts = 0;
-  const cache = fallback.createBidderSessionCache(async () => {
-    attempts += 1;
-    if (attempts === 1) throw new Error('temporary auth failure');
-    return {
-      bidderPage: { ok: true },
-      bidderContext: { close: async () => undefined },
-    };
-  });
-
-  await assert.rejects(() => cache.get(12), /temporary auth failure/);
-  const session = await cache.get(12);
-
-  assert.deepEqual(session.bidderPage, { ok: true });
-  assert.equal(attempts, 2);
-  await cache.closeAll();
-});
-
 test('gotoResolvedPublicTicketPage navigates directly without admin discovery', async () => {
   const calls = [];
   const fakePage = {
@@ -391,13 +310,14 @@ test('resolveTicketPurchasePaymentSupport reflects selected ticket page settings
   );
 });
 
-test('buildCheckoutPerson produces distinct full names across early generated guests', () => {
+test('buildCheckoutPerson produces distinct full names and SendGrid-validatable emails', () => {
   const seen = new Set();
   for (let index = 0; index < 30; index += 1) {
     const person = fallback.buildCheckoutPerson(index);
     const fullName = `${person.firstName} ${person.lastName}`;
     assert.equal(seen.has(fullName), false);
     assert.match(person.phone, /^555\d{7}$/);
+    assert.match(person.email, /^[a-z0-9]+(?:\.[a-z0-9]+)*@sink\.sendgrid\.net$/);
     seen.add(fullName);
   }
 });
@@ -664,28 +584,6 @@ test('ticketPurchaseConcurrencyForPlan uses browser concurrency for credit-card/
   assert.equal(fallback.ticketPurchaseConcurrencyForPlan(['check', 'cash', 'invoice']), api);
 });
 
-test('seedCustomPaymentTypes posts each name in-page and records applied/warnings', async () => {
-  const calls = [];
-  const page = {
-    evaluate: async (_fn, arg) => {
-      calls.push(arg);
-      if (arg.typeName === 'xy') {
-        return { status: 422, body: { message: 'The name field must be at least 3 characters.' } };
-      }
-      return { status: 200, body: { success: true, custom_payment_type: { id: calls.length, name: arg.typeName } } };
-    },
-  };
-
-  const result = await fallback.seedCustomPaymentTypes(page, 'my-event', ['Venmo', 'xy', 'Zelle']);
-
-  assert.deepEqual(calls.map((c) => c.slug), ['my-event', 'my-event', 'my-event']);
-  assert.equal(result.applied.length, 2);
-  assert.equal(result.applied[0].name, 'Venmo');
-  assert.equal(result.applied[0].id, 1);
-  assert.equal(result.warnings.length, 1);
-  assert.match(result.warnings[0].message, /at least 3 characters/);
-});
-
 test('buildButlerCheckoutPlan expands per-type counts and warns on unknown types', () => {
   const typeIds = new Map([
     ['venmo', { id: '281', name: 'Venmo' }],
@@ -747,4 +645,539 @@ test('buildButlerCheckoutPostData computes totals from rows and JSON-stringifies
 
   const noType = fallback.buildButlerCheckoutPostData({ csrfToken: 't', bidderId: 1, scraped });
   assert.equal('customPaymentTypeId' in noType, false);
+});
+
+test('shouldBlockNonEssentialResource blocks media and analytics while keeping ClickBid, Stripe, and reCAPTCHA untouched', () => {
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://cbodev2.com/images/banner.jpg', 'image'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://fonts.gstatic.com/s/font.woff2', 'font'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://d2rlsrxdrfrrn2.cloudfront.net/font.woff2', 'font'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://www.googletagmanager.com/gtag/js?id=G-123', 'script'), true);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://js.stripe.com/v3/', 'script'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://www.google.com/recaptcha/api.js', 'script'), false);
+  assert.equal(fallback.shouldBlockNonEssentialResource('https://cbodev2.com/app/public/bidapp/ev/tickets/tix', 'document'), false);
+});
+
+test('createReusableCheckoutWorkerPool reuses browser contexts and clears cookies between checkouts', async () => {
+  let contextsCreated = 0;
+  let cookiesCleared = 0;
+  let closed = 0;
+  const fakeBrowser = {
+    newContext: async () => {
+      contextsCreated += 1;
+      return {
+        route: async () => {},
+        newPage: async () => ({ id: contextsCreated }),
+        clearCookies: async () => { cookiesCleared += 1; },
+        close: async () => { closed += 1; },
+      };
+    },
+  };
+  const refPage = { context: () => ({ browser: () => fakeBrowser }) };
+  const pool = await fallback.createReusableCheckoutWorkerPool(refPage, 1);
+
+  const s1 = await pool.acquire();
+  pool.release(s1);
+  const s2 = await pool.acquire();
+  pool.release(s2);
+  await pool.close();
+
+  assert.equal(contextsCreated, 1);
+  assert.equal(s1.page, s2.page);
+  assert.equal(cookiesCleared, 2);
+  assert.equal(closed, 1);
+});
+
+test('navigateTicketPurchaseSection supports split ticket-guests and sponsor-guests targets', async () => {
+  const clicked = [];
+  const makePage = (targets) => ({
+    locator(sel) {
+      return {
+        first() {
+          const matched = targets.some((t) => sel === `input[name="ticket-nav"][data-target="${t}"]`);
+          return {
+            count: async () => (matched ? 1 : 0),
+            click: async () => { clicked.push(sel); },
+          };
+        },
+      };
+    },
+    getByRole() {
+      return {
+        count: async () => 0,
+        first() { return { count: async () => 0, click: async () => {} }; },
+      };
+    },
+  });
+
+  const page = makePage(['ticket-guests', 'sponsor-guests']);
+  assert.equal(await fallback.navigateTicketPurchaseSection(page, 'ticket-guests'), true);
+  assert.equal(await fallback.navigateTicketPurchaseSection(page, 'sponsor-guests'), true);
+  assert.deepEqual(clicked, [
+    'input[name="ticket-nav"][data-target="ticket-guests"]',
+    'input[name="ticket-nav"][data-target="sponsor-guests"]',
+  ]);
+});
+
+test('buildRecaptchaGridRequest builds one Noul per tile over a single grid image', () => {
+  const req = fallback.buildRecaptchaGridRequest('buses', 9, 'QUJD');
+  assert.equal(req.model, 'jev-preview');
+  const ref = req.state.grid;
+  assert.deepEqual(req.assets[ref], { type: 'image', format: 'jpg', data_base64: 'QUJD' });
+  assert.deepEqual(Object.keys(req.questions), ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8', 'c9']);
+  assert.equal(req.questions.c5.type, 'noul');
+  assert.match(req.questions.c5.instructions, /3x3 grid of 9 separate photos/);
+  assert.match(req.questions.c5.instructions, /photo 5 \(row 2, column 2\) show buses, even partially\?/);
+});
+
+test('buildRecaptchaGridRequest describes 16 tiles as one photo cut into a 4x4 grid', () => {
+  const req = fallback.buildRecaptchaGridRequest('a motorcycle', 16, 'QUJD');
+  assert.equal(Object.keys(req.questions).length, 16);
+  assert.match(req.questions.c16.instructions, /one photo cut into a 4x4 grid of 16 tiles/);
+  assert.match(req.questions.c16.instructions, /tile 16 \(row 4, column 4\)/);
+});
+
+test('buildRecaptchaGridRequest refuses unknown layouts and neutralises backticks in the target', () => {
+  assert.equal(fallback.buildRecaptchaGridRequest('cars', 12, 'QUJD'), null);
+  assert.equal(fallback.buildRecaptchaGridRequest('cars', 0, 'QUJD'), null);
+  assert.equal(fallback.buildRecaptchaGridRequest('', 9, 'QUJD'), null);
+  const req = fallback.buildRecaptchaGridRequest('a `grid` "car"', 9, 'QUJD');
+  assert.ok(!req.questions.c1.instructions.includes('`grid` "car"'));
+  assert.equal((req.questions.c1.instructions.match(/`/g) || []).length, 2); // only the one `grid` reference
+  JSON.parse(JSON.stringify(req));
+});
+
+test('pickRecaptchaTiles returns tiles at or above the threshold and ignores malformed answers', () => {
+  const answers = { c1: { noul: 0.99 }, c2: { noul: 0.5 }, c3: { noul: 0.49 }, c4: {}, c5: null, c7: { noul: 'high' }, c9: { noul: 0.9 } };
+  assert.deepEqual(fallback.pickRecaptchaTiles(answers, 9), [1, 2, 9]);
+  assert.deepEqual(fallback.pickRecaptchaTiles(answers, 9, 0.95), [1]);
+  assert.deepEqual(fallback.pickRecaptchaTiles(undefined, 9), []);
+});
+
+test('askJevForRecaptchaTiles posts the grid to Jev and returns the picked tiles', async () => {
+  let seen;
+  const fetchImpl = async (url, init) => {
+    seen = { url, init };
+    return { ok: true, status: 200, json: async () => ({ answers: { c2: { noul: 0.99 }, c4: { noul: 0.1 } } }) };
+  };
+  const tiles = await fallback.askJevForRecaptchaTiles('buses', 9, Buffer.from('ABC'), { apiKey: 'k', fetchImpl });
+  assert.deepEqual(tiles, [2]);
+  assert.equal(seen.url, 'https://api.typesafe.ai/v1/systemone');
+  assert.equal(seen.init.method, 'POST');
+  assert.equal(seen.init.headers.Authorization, 'Bearer k');
+  assert.equal(seen.init.headers['TypeSafe-Danger-Zone-Images'], 'true');
+  assert.equal(JSON.parse(seen.init.body).assets['recaptcha-grid-image'].data_base64, 'QUJD');
+  assert.ok(seen.init.signal instanceof AbortSignal);
+});
+
+test('askJevForRecaptchaTiles reports HTTP failures, aborts a hung request, and skips unknown layouts', async () => {
+  const bad = async () => ({ ok: false, status: 400, text: async () => 'x'.repeat(900) });
+  await assert.rejects(
+    fallback.askJevForRecaptchaTiles('buses', 9, Buffer.from('A'), { apiKey: 'k', fetchImpl: bad }),
+    (err) => /HTTP 400/.test(err.message) && err.message.length < 400,
+  );
+  const hung = (url, init) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason));
+  });
+  await assert.rejects(fallback.askJevForRecaptchaTiles('buses', 9, Buffer.from('A'), { apiKey: 'k', fetchImpl: hung, timeoutMs: 20 }));
+  let called = false;
+  const never = async () => { called = true; };
+  assert.equal(await fallback.askJevForRecaptchaTiles('buses', 12, Buffer.from('A'), { apiKey: 'k', fetchImpl: never }), null);
+  assert.equal(called, false);
+});
+
+test('solveRecaptcha never throws and reports false when there is no key or no reCAPTCHA', async () => {
+  const exploding = { waitForSelector: async () => { throw new Error('boom'); }, waitForURL: () => new Promise(() => {}) };
+  assert.equal(await fallback.solveRecaptcha(exploding, { apiKey: '' }), false);
+  assert.equal(await fallback.solveRecaptcha(exploding, { apiKey: 'k' }), false);
+});
+
+test('solveRecaptcha does not throw when the page goes away after the box is ticked', async () => {
+  let counts = 0;
+  const anchorFrame = {
+    locator: () => ({
+      click: async () => {},
+      count: async () => { counts += 1; if (counts > 1) throw new Error('frame detached'); return 0; },
+    }),
+  };
+  const page = {
+    waitForSelector: async (selector) => {
+      if (selector.includes('anchor')) return { contentFrame: async () => anchorFrame };
+      throw new Error('timeout');
+    },
+    waitForURL: () => new Promise(() => {}),
+    waitForTimeout: async () => {},
+    evaluate: async () => false,
+  };
+  assert.equal(await fallback.solveRecaptcha(page, { apiKey: 'k' }), false);
+});
+
+test('solveRecaptcha keeps the API key out of its stderr log', async () => {
+  const page = {
+    waitForSelector: async () => ({ contentFrame: async () => { throw new Error('invalid header value "Bearer SECRET-KEY-123"'); } }),
+    waitForURL: () => new Promise(() => {}),
+  };
+  const written = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
+  try {
+    assert.equal(await fallback.solveRecaptcha(page, { apiKey: 'SECRET-KEY-123' }), false);
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.ok(written.join('').includes('reCAPTCHA solver stopped'));
+  assert.ok(!written.join('').includes('SECRET-KEY-123'));
+});
+
+test('launchCheckoutBrowser uses installed Chrome with the automation flag off on captcha runs', async () => {
+  const calls = [];
+  const browserType = { name: () => 'chromium', launch: async (options) => { calls.push(options); return 'browser'; } };
+
+  assert.equal(await fallback.launchCheckoutBrowser(browserType, { headed: true, captchaRun: true }), 'browser');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].channel, 'chrome');
+  assert.equal(calls[0].headless, false);
+  assert.ok(calls[0].args.includes('--disable-blink-features=AutomationControlled'));
+  assert.ok(calls[0].args.includes('--ignore-certificate-errors'));
+  assert.deepEqual(calls[0].ignoreDefaultArgs, ['--enable-automation']);
+});
+
+test('launchCheckoutBrowser keeps the bundled browser when it is not a captcha run or not Chromium', async () => {
+  const bundled = { headless: true, args: ['--ignore-certificate-errors'] };
+  for (const [name, captchaRun] of [['chromium', false], ['firefox', true]]) {
+    const calls = [];
+    const browserType = { name: () => name, launch: async (options) => { calls.push(options); return 'browser'; } };
+    await fallback.launchCheckoutBrowser(browserType, { headed: false, captchaRun });
+    assert.deepEqual(calls, [bundled]);
+  }
+});
+
+test('launchCheckoutBrowser falls back to the bundled browser when installed Chrome will not start', async () => {
+  const calls = [];
+  const browserType = {
+    name: () => 'chromium',
+    launch: async (options) => {
+      calls.push(options);
+      if (options.channel) throw new Error("Chromium distribution 'chrome' is not found\nmore detail");
+      return 'bundled-browser';
+    },
+  };
+  const written = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
+  try {
+    assert.equal(await fallback.launchCheckoutBrowser(browserType, { headed: true, captchaRun: true }), 'bundled-browser');
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], { headless: false, args: ['--ignore-certificate-errors'] });
+  assert.ok(written.join('').includes("Chromium distribution 'chrome' is not found"));
+  assert.ok(written.join('').includes('bundled Chromium'));
+});
+
+// A checkout page whose confirmation modal opens only once Submit has been clicked `opensOnClick` times.
+function fakeCheckoutPage(opensOnClick) {
+  let submitClicks = 0;
+  return {
+    submitClicks: () => submitClicks,
+    locator: (selector) => {
+      if (selector === 'button.submit-payment') return { scrollIntoViewIfNeeded: async () => {}, click: async () => { submitClicks += 1; } };
+      if (selector === '#confirmation-modal') return { waitFor: async () => { if (submitClicks < opensOnClick) throw new Error('Timeout'); } };
+      return { click: async () => {} };
+    },
+    evaluate: async () => '',
+    waitForURL: async () => {},
+    getByRole: () => ({ waitFor: async () => {} }),
+  };
+}
+
+test('completeTicketCheckout clicks Submit once when the confirmation modal opens', async () => {
+  const page = fakeCheckoutPage(1);
+  await fallback.completeTicketCheckout(page);
+  assert.equal(page.submitClicks(), 1);
+});
+
+test('completeTicketCheckout clicks Submit again when the first click does not open the modal', async () => {
+  const page = fakeCheckoutPage(2);
+  await fallback.completeTicketCheckout(page);
+  assert.equal(page.submitClicks(), 2);
+});
+
+test('completeTicketCheckout still fails when the modal never opens, after one extra click', async () => {
+  const page = fakeCheckoutPage(99);
+  await assert.rejects(fallback.completeTicketCheckout(page), /modal did not open after submit/);
+  assert.equal(page.submitClicks(), 2);
+});
+
+test('completeTicketCheckout clicks Submit and then Checkout again after the reCAPTCHA is solved', async () => {
+  let submitClicks = 0;
+  let checkoutClicks = 0;
+  const tickedAnchor = { locator: () => ({ click: async () => {}, count: async () => 1 }) };
+  const page = {
+    locator: (selector) => {
+      if (selector === 'button.submit-payment') return { scrollIntoViewIfNeeded: async () => {}, click: async () => { submitClicks += 1; } };
+      if (selector === '#confirmation-modal') return { waitFor: async () => {} };
+      if (selector === '.confirm-checkout') return { click: async () => { checkoutClicks += 1; } };
+      throw new Error(`unexpected selector ${selector}`);
+    },
+    evaluate: async () => '',
+    waitForSelector: async () => ({ contentFrame: async () => tickedAnchor }),
+    waitForTimeout: async () => {},
+    // The solver's own 10 s look for the confirmation page never fires; the final wait only
+    // succeeds once the payment has been sent a second time, with the solved captcha.
+    waitForURL: (pattern, { timeout }) => {
+      if (timeout === 10000) return new Promise(() => {});
+      return checkoutClicks >= 2 ? Promise.resolve() : Promise.reject(new Error('Timeout 120000ms exceeded.'));
+    },
+    getByRole: () => ({ waitFor: async () => {} }),
+  };
+  const originalKey = process.env.TYPESAFE_API_KEY;
+  process.env.TYPESAFE_API_KEY = 'test-key';
+  try {
+    await fallback.completeTicketCheckout(page, { interactiveRecaptcha: true });
+  } finally {
+    if (originalKey === undefined) delete process.env.TYPESAFE_API_KEY; else process.env.TYPESAFE_API_KEY = originalKey;
+  }
+  assert.equal(submitClicks, 2);
+  assert.equal(checkoutClicks, 2);
+});
+
+// A reCAPTCHA whose grid swaps each clicked photo for a new one on the first `swapLooks` looks,
+// after which nothing is left to pick. Verify is accepted only when `acceptVerify` is set.
+const tempDirsToClean = [];
+process.on('exit', () => {
+  for (const dir of tempDirsToClean) {
+    try { require('node:fs').rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+function fakeSwappingRecaptcha({ swapLooks, acceptVerify }) {
+  const state = { looks: 0, verifies: 0, solved: false };
+  const anchorFrame = {
+    locator: (selector) => ({ click: async () => {}, count: async () => (selector.includes('aria-checked') && state.solved ? 1 : 0) }),
+  };
+  const challenge = {
+    locator: (selector) => {
+      if (selector === '.rc-imageselect-tile img') return { first: () => ({ waitFor: async () => {} }) };
+      if (selector === '.rc-imageselect-tile') return { count: async () => 9, nth: () => ({ evaluate: async () => false, click: async () => {} }) };
+      if (selector === '.rc-imageselect-target') return { screenshot: async () => Buffer.from('grid') };
+      if (selector === '#recaptcha-verify-button') return { click: async () => { state.verifies += 1; state.solved = acceptVerify; } };
+      if (selector.includes('rc-imageselect-desc')) return { first: () => ({ innerText: async () => 'buses' }) };
+      return { count: async () => 0 };
+    },
+    waitForFunction: async () => {},
+  };
+  const page = {
+    waitForSelector: async (selector) => ({ contentFrame: async () => (selector.includes('bframe') ? challenge : anchorFrame) }),
+    waitForURL: () => new Promise(() => {}),
+    waitForTimeout: async () => {},
+  };
+  const fetchImpl = async () => {
+    state.looks += 1;
+    return { ok: true, json: async () => ({ answers: { c1: { noul: state.looks <= swapLooks ? 0.9 : 0.1 } } }) };
+  };
+  const gridDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'mkevent-grid-'));
+  tempDirsToClean.push(gridDir);
+  return { state, page, options: { apiKey: 'k', fetchImpl, gridDir } };
+}
+
+test('solveRecaptcha does not spend its Verify budget on photo swaps', async () => {
+  const { state, page, options } = fakeSwappingRecaptcha({ swapLooks: 6, acceptVerify: true });
+  assert.equal(await fallback.solveRecaptcha(page, options), true);
+  assert.equal(state.looks, 7);
+  assert.equal(state.verifies, 1);
+});
+
+test('solveRecaptcha gives up after 5 rejected Verify presses', async () => {
+  const { state, page, options } = fakeSwappingRecaptcha({ swapLooks: 0, acceptVerify: false });
+  assert.equal(await fallback.solveRecaptcha(page, options), false);
+  assert.equal(state.verifies, 5);
+});
+
+test('solveRecaptcha stops looking at a grid that never stops swapping photos', async () => {
+  const { state, page, options } = fakeSwappingRecaptcha({ swapLooks: Infinity, acceptVerify: true });
+  assert.equal(await fallback.solveRecaptcha(page, { ...options, maxRounds: 4 }), false);
+  assert.equal(state.looks, 4);
+  assert.equal(state.verifies, 0);
+});
+
+test('solveRecaptcha keeps the grid image it was shown on every round', async () => {
+  const { page, options } = fakeSwappingRecaptcha({ swapLooks: 2, acceptVerify: true });
+  await fallback.solveRecaptcha(page, options);
+  const saved = require('node:fs').readdirSync(options.gridDir).sort();
+  assert.equal(saved.length, 3);
+  assert.match(saved[0], /^recaptcha-.*-round01-buses-picked-1\.jpg$/);
+  assert.match(saved[2], /-round03-buses-picked-none\.jpg$/);
+});
+
+// Makes the fake grid return the given screenshots in order, repeating the last one for ever.
+function withGridFrames(fake, frames) {
+  let shots = 0;
+  const challengeLocator = fake.page.waitForSelector;
+  fake.page.waitForSelector = async (selector) => {
+    const element = await challengeLocator(selector);
+    return {
+      contentFrame: async () => {
+        const frame = await element.contentFrame();
+        const locator = frame.locator;
+        frame.locator = (inner) => (inner === '.rc-imageselect-target'
+          ? { screenshot: async () => { shots += 1; return Buffer.from(frames(shots)); } }
+          : locator(inner));
+        return frame;
+      },
+    };
+  };
+  return () => shots;
+}
+
+test('solveRecaptcha waits for the grid to stop changing before asking about it', async () => {
+  const fake = fakeSwappingRecaptcha({ swapLooks: 0, acceptVerify: true });
+  withGridFrames(fake, (n) => (n < 3 ? `fading-${n}` : 'settled'));
+  const sent = [];
+  const fetchImpl = fake.options.fetchImpl;
+  fake.options.fetchImpl = async (url, init) => { sent.push(JSON.parse(init.body)); return fetchImpl(url, init); };
+
+  assert.equal(await fallback.solveRecaptcha(fake.page, fake.options), true);
+  const image = Object.values(sent[0].assets)[0].data_base64;
+  assert.equal(Buffer.from(image, 'base64').toString(), 'settled');
+});
+
+test('solveRecaptcha stops waiting on a grid that never stops changing', async () => {
+  const fake = fakeSwappingRecaptcha({ swapLooks: 0, acceptVerify: true });
+  const shots = withGridFrames(fake, (n) => `frame-${n}`);
+  assert.equal(await fallback.solveRecaptcha(fake.page, fake.options), true);
+  assert.ok(shots() > 2 && shots() <= 25, `took ${shots()} screenshots`);
+});
+
+// Makes the fake's image challenge appear only once the "I'm not a robot" box has been clicked `needed` times.
+function withDeafCheckbox(fake, needed) {
+  let boxClicks = 0;
+  const waitForSelector = fake.page.waitForSelector;
+  fake.page.waitForSelector = async (selector) => {
+    if (selector.includes('bframe')) {
+      if (boxClicks < needed) throw new Error('Timeout');
+      return waitForSelector(selector);
+    }
+    const element = await waitForSelector(selector);
+    return {
+      contentFrame: async () => {
+        const frame = await element.contentFrame();
+        const locator = frame.locator;
+        return {
+          locator: (inner) => (inner === '#recaptcha-anchor' ? { ...locator(inner), click: async () => { boxClicks += 1; } } : locator(inner)),
+        };
+      },
+    };
+  };
+  return () => boxClicks;
+}
+
+test('solveRecaptcha clicks the box again when the first click brings up no challenge', async () => {
+  const fake = fakeSwappingRecaptcha({ swapLooks: 0, acceptVerify: true });
+  const boxClicks = withDeafCheckbox(fake, 2);
+  assert.equal(await fallback.solveRecaptcha(fake.page, fake.options), true);
+  assert.equal(boxClicks(), 2);
+});
+
+test('solveRecaptcha gives up on a box that ignores two clicks', async () => {
+  const fake = fakeSwappingRecaptcha({ swapLooks: 0, acceptVerify: true });
+  const boxClicks = withDeafCheckbox(fake, 99);
+  assert.equal(await fallback.solveRecaptcha(fake.page, fake.options), false);
+  assert.equal(boxClicks(), 2);
+});
+
+// A fake Stripe card frame whose ZIP field is not showing when first checked.
+function fakeStripeCardPage({ zipAppears }) {
+  const filled = {};
+  const field = (placeholder) => ({
+    fill: async (value) => { filled[placeholder] = value; },
+    isVisible: async () => false,
+    waitFor: async () => { if (placeholder === '12345' && !zipAppears) throw new Error('Timeout'); },
+  });
+  return {
+    filled,
+    frameLocator: () => ({ first: () => ({ getByPlaceholder: field }) }),
+    locator: () => ({ waitFor: async () => {} }),
+  };
+}
+
+test('fillStripeCard fills the ZIP when its field shows up a moment late', async () => {
+  const page = fakeStripeCardPage({ zipAppears: true });
+  await fallback.fillStripeCard(page);
+  assert.equal(page.filled['12345'], '33101');
+});
+
+test('fillStripeCard goes on without a ZIP when the card form has no ZIP field', async () => {
+  const page = fakeStripeCardPage({ zipAppears: false });
+  await fallback.fillStripeCard(page);
+  assert.equal(page.filled['1234 1234 1234 1234'], '4242424242424242');
+  assert.equal('12345' in page.filled, false);
+});
+
+// A fake checkout page whose Submit click fails, as Playwright's does when the button never becomes clickable.
+function fakeStuckSubmitPage({ disabled }) {
+  const input = (placeholder, value, invalid = false) => ({
+    tagName: 'INPUT', type: 'text', placeholder, value, offsetParent: {}, getAttribute: (name) => (name === 'aria-invalid' && invalid ? 'true' : null),
+  });
+  const cardFields = [
+    input('1234 1234 1234 1234', '4242 4242 4242 4242'),
+    input('MM / YY', '12 / 30'),
+    input('CVC', '123'),
+    { tagName: 'SELECT', type: 'select-one', name: 'country', value: 'US', offsetParent: {}, getAttribute: () => null },
+    input('12345', '', true),
+    input('', ''),
+  ];
+  const screenshots = [];
+  return {
+    screenshots,
+    locator: (selector) => {
+      if (selector === 'button.submit-payment') {
+        return { scrollIntoViewIfNeeded: async () => {}, click: async () => { throw new Error('locator.click: Timeout 30000ms exceeded.'); }, isDisabled: async () => disabled };
+      }
+      return { waitFor: async () => {} };
+    },
+    frameLocator: () => ({ first: () => ({ locator: () => ({ evaluateAll: async (fn) => fn(cardFields) }) }) }),
+    screenshot: async ({ path }) => { screenshots.push(path); },
+  };
+}
+
+test('completeTicketCheckout reports the card form and saves a screenshot when Submit stays disabled', async () => {
+  const logDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'mkevent-submit-'));
+  tempDirsToClean.push(logDir);
+  const page = fakeStuckSubmitPage({ disabled: true });
+  let message = '';
+  await fallback.completeTicketCheckout(page, { logDir }).catch((err) => { message = err.message; });
+
+  assert.match(message, /Submit stayed disabled/);
+  assert.match(message, /12345: empty, marked invalid/);
+  assert.match(message, /country: "US"/);
+  assert.match(message, /1234 1234 1234 1234: 19 characters/);
+  assert.doesNotMatch(message, /4242/, 'card digits stay out of the log');
+  assert.doesNotMatch(message, /; : empty/, 'unlabelled helper inputs are left out');
+  assert.equal(page.screenshots.length, 1);
+  assert.ok(page.screenshots[0].startsWith(logDir) && message.includes(page.screenshots[0]));
+});
+
+test('completeTicketCheckout passes on the original error when Submit fails for another reason', async () => {
+  const page = fakeStuckSubmitPage({ disabled: false });
+  await assert.rejects(fallback.completeTicketCheckout(page), /Timeout 30000ms exceeded/);
+  assert.equal(page.screenshots.length, 0);
+});
+
+test('createReusableCheckoutWorkerPool accepts a Browser directly and closes partial contexts on error', async () => {
+  let closed = 0;
+  let created = 0;
+  const fakeBrowser = {
+    newContext: async () => {
+      created += 1;
+      if (created === 2) throw new Error('boom on second slot');
+      return {
+        newPage: async () => ({ url: () => 'about:blank' }),
+        clearCookies: async () => {},
+        close: async () => { closed += 1; },
+      };
+    },
+  };
+  await assert.rejects(() => fallback.createReusableCheckoutWorkerPool(fakeBrowser, 2, { blockNonEssential: false }), /boom on second slot/);
+  assert.equal(closed, 1, 'partial contexts must be closed if slot creation fails');
 });

@@ -608,6 +608,7 @@ test('generateItems with useFaker produces type-appropriate names and varied pri
 test('environment presets derive API URL from the single base URL', () => {
   assert.equal(model.ENVIRONMENTS.dev.baseUrl, 'https://cbodev.bid');
   assert.equal(model.ENVIRONMENTS.dev4.baseUrl, 'https://cbodev4.com');
+  assert.equal(model.ENVIRONMENTS.canada.baseUrl, 'https://cboca.io');
   assert.deepEqual(model.environmentPatch('triage'), {
     env: 'triage',
     environmentLabel: 'Triage',
@@ -1227,31 +1228,6 @@ test('browserFallbackCreateEvent posts to the proxy fallback endpoint', async ()
   }
 });
 
-test('browserFallbackApplyPostItemConfig posts to the proxy post-item endpoint', async () => {
-  const originalFetch = global.fetch;
-  let capturedUrl;
-  let capturedBody;
-  global.fetch = async (url, options) => {
-    capturedUrl = url;
-    capturedBody = JSON.parse(options.body);
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, eventId: 'evt-qty' }),
-    };
-  };
-
-  try {
-    const result = await model.browserFallbackApplyPostItemConfig('http://localhost:9999/proxy', { eventId: 'evt-qty', quantityItems: [{ id: '12' }] });
-    assert.equal(capturedUrl, 'http://localhost:9999/fallback/post-item-config');
-    assert.equal(capturedBody.eventId, 'evt-qty');
-    assert.equal(capturedBody.quantityItems[0].id, '12');
-    assert.equal(result.eventId, 'evt-qty');
-  } finally {
-    global.fetch = originalFetch;
-  }
-});
-
 test('httpCreateEvent posts to the http create endpoint', async () => {
   const originalFetch = global.fetch;
   let capturedUrl;
@@ -1292,6 +1268,80 @@ test('httpCreateEvent re-attaches eventLikelyCreated from the error envelope', a
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('normalizeTicketPages expands pageCount into template clones with suffixed names', () => {
+  const normalized = model.normalizeTicketPages({
+    enabled: true,
+    preset: 'custom',
+    pageCount: 17,
+    pages: [{ formName: 'tix', displayName: 'Tickets', individualTickets: [{ name: 'VIP', price: 250 }] }],
+  });
+  assert.equal(normalized.pageCount, 17);
+  assert.equal(normalized.pages.length, 17);
+  assert.equal(normalized.pages[0].formName, 'tix');
+  assert.equal(normalized.pages[1].formName, 'tix2');
+  assert.equal(normalized.pages[16].formName, 'tix17');
+  assert.equal(normalized.pages[1].displayName, 'Tickets 2');
+  const formNames = new Set(normalized.pages.map((page) => page.formName));
+  assert.equal(formNames.size, 17);
+  // Clones copy the template config.
+  assert.equal(normalized.pages[16].individualTickets[0].name, 'VIP');
+  assert.equal(normalized.pages[16].individualTickets[0].price, 250);
+});
+
+test('normalizeTicketPages re-expands clones from an edited template and truncates when pageCount drops', () => {
+  const expanded = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 3,
+    pages: [{ formName: 'tix', individualTickets: [{ name: 'General Admission', price: 100 }] }],
+  });
+  // UI writes back only the edited template; clones must pick up the edit.
+  const edited = model.normalizeTicketPages({
+    ...expanded,
+    pages: [{ ...expanded.pages[0], individualTickets: [{ name: 'Gala Seat', price: 175 }] }],
+  });
+  assert.equal(edited.pages.length, 3);
+  assert.equal(edited.pages[2].individualTickets[0].name, 'Gala Seat');
+  assert.equal(edited.pages[2].individualTickets[0].price, 175);
+
+  const truncated = model.normalizeTicketPages({ ...edited, pageCount: 1 });
+  assert.equal(truncated.pages.length, 1);
+  assert.equal(truncated.pageCount, 1);
+});
+
+test('normalizeTicketPages clamps pageCount and defaults it from explicit pages', () => {
+  assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 500, pages: [] }).pageCount, 30);
+  assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 0, pages: [] }).pageCount, 1);
+  assert.equal(model.normalizeTicketPages().pageCount, 1);
+
+  // Clearing pageCount (0) on an existing multi-page config clamps to 1 instead of snapping back.
+  const cleared = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 0,
+    pages: [{ formName: 'tix' }, { formName: 'tix2' }, { formName: 'tix3' }],
+  });
+  assert.equal(cleared.pageCount, 1);
+  assert.equal(cleared.pages.length, 1);
+
+  // Old recipes with explicit multi-page arrays and no pageCount keep every page.
+  const legacy = model.normalizeTicketPages({
+    enabled: true,
+    pages: [{ formName: 'tix' }, { formName: 'gala' }],
+  });
+  assert.equal(legacy.pageCount, 2);
+  assert.equal(legacy.pages.length, 2);
+  assert.equal(legacy.pages[1].formName, 'gala');
+});
+
+test('normalizeTicketPages keeps clone form names within the 20-char clamp', () => {
+  const normalized = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 12,
+    pages: [{ formName: 'a'.repeat(20) }],
+  });
+  assert.equal(normalized.pages[11].formName.length <= 20, true);
+  assert.equal(new Set(normalized.pages.map((page) => page.formName)).size, 12);
 });
 
 test('normalizeTicketPages is idempotent for page-level custom questions', () => {
@@ -1376,4 +1426,69 @@ test('butler checkouts: non-finite counts are dropped (imported recipes can carr
     },
   }, model.DEFAULT_CONFIG.ticketPages);
   assert.deepEqual(normalized.butlerCheckouts, { enabled: true, perType: { Check: 1 } });
+});
+
+function configWithTicketPurchases(ticketPurchases, { tickets = 100, sponsors = 42, activityEnabled = true, pagesEnabled = true } = {}) {
+  const ticketPages = model.normalizeTicketPages({
+    enabled: pagesEnabled,
+    preset: 'custom',
+    pages: [{
+      formName: 'tix',
+      individualTickets: [{ name: 'General Admission', price: 100, ticketsPerPurchase: 1, availability: tickets, visible: true }],
+      sponsors: [{ title: 'Gold Sponsor', price: 1000, ticketsPerPurchase: 8, availability: sponsors, visible: true }],
+      underwriting: [{ title: 'Dessert Sponsor', price: 500, availability: 5, visible: true }],
+    }],
+  });
+  return {
+    basics: { name: 'Limits' },
+    ticketPages,
+    postCreateActivity: model.normalizePostCreateActivity({ enabled: activityEnabled, ticketPurchases }, ticketPages),
+  };
+}
+const availabilityOf = (config) => ({
+  ticket: config.ticketPages.pages[0].individualTickets[0].availability,
+  sponsor: config.ticketPages.pages[0].sponsors[0].availability,
+  underwriting: config.ticketPages.pages[0].underwriting[0].availability,
+});
+
+test('raiseTicketAvailabilityForPurchases raises every option a mixed run would sell out, to the need plus 10%', () => {
+  // The neoncrownbenefit run of 2026-12-05: 74 purchases of 10, alternating between the two options.
+  const config = configWithTicketPurchases({ targetMode: 'mixed', quantity: 10, paymentMix: { check: 19, cash: 24, invoice: 23, credit_card: 8 } });
+  const raised = model.raiseTicketAvailabilityForPurchases(config);
+  assert.deepEqual(availabilityOf(raised), { ticket: 407, sponsor: 407, underwriting: 5 });
+  assert.equal(raised.basics, config.basics);
+  assert.equal(model.raiseTicketAvailabilityForPurchases(raised), raised, 'a raised config needs nothing more');
+});
+
+test('raiseTicketAvailabilityForPurchases splits an odd mixed run the way the purchases are dealt out', () => {
+  const config = configWithTicketPurchases({ targetMode: 'mixed', quantity: 1, paymentMix: { check: 5 } }, { tickets: 1, sponsors: 1 });
+  // Purchases 1, 3 and 5 buy the ticket; 2 and 4 buy the sponsorship.
+  assert.deepEqual(availabilityOf(model.raiseTicketAvailabilityForPurchases(config)), { ticket: 4, sponsor: 3, underwriting: 5 });
+});
+
+test('raiseTicketAvailabilityForPurchases raises only the one option a specific run buys', () => {
+  const config = configWithTicketPurchases({ targetMode: 'specific', targetType: 'sponsor-ticket', targetIndex: 0, quantity: 1, paymentMix: { cash: 30 } }, { sponsors: 10 });
+  assert.deepEqual(availabilityOf(model.raiseTicketAvailabilityForPurchases(config)), { ticket: 100, sponsor: 33, underwriting: 5 });
+});
+
+test('raiseTicketAvailabilityForPurchases leaves the config alone when nothing would sell out', () => {
+  const enough = configWithTicketPurchases({ targetMode: 'mixed', quantity: 1, paymentMix: { check: 20 } }, { tickets: 10, sponsors: 10 });
+  assert.equal(model.raiseTicketAvailabilityForPurchases(enough), enough);
+
+  const tooMany = { targetMode: 'mixed', quantity: 10, paymentMix: { check: 74 } };
+  for (const off of [{ activityEnabled: false }, { pagesEnabled: false }]) {
+    const config = configWithTicketPurchases(tooMany, off);
+    assert.equal(model.raiseTicketAvailabilityForPurchases(config), config);
+  }
+  const purchasesOff = configWithTicketPurchases({ ...tooMany, enabled: false });
+  assert.equal(model.raiseTicketAvailabilityForPurchases(purchasesOff), purchasesOff);
+});
+
+test('buildRecipe raises ticket availability automatically for programmatic runs', () => {
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    ...configWithTicketPurchases({ targetMode: 'specific', targetType: 'sponsor-ticket', targetIndex: 0, quantity: 1, paymentMix: { cash: 30 } }, { sponsors: 10 }),
+  };
+  const recipe = model.buildRecipe(config);
+  assert.equal(recipe.ticketPages.pages[0].sponsors[0].availability, 33);
 });

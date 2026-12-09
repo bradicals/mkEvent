@@ -14,6 +14,7 @@ const TRUSTED_CLICKBID_HOSTS = new Set([
   'cbodev2.com',
   'cbodev3.com',
   'cbodev4.com',
+  'cboca.io',
 ]);
 
 const REDACTED = '[REDACTED]';
@@ -21,11 +22,12 @@ const SENSITIVE_KEYS = new Set(['authorization', 'orgtoken', 'token', 'adminpass
 
 // Required fields per fallback route (mirrors proxy-server.py).
 const FALLBACK_REQUIRED = {
+  'capture-session': ['baseUrl', 'organizationId', 'browser', 'adminEmail', 'adminPassword'],
   'create-event': ['baseUrl', 'organizationId', 'browser', 'adminEmail', 'adminPassword', 'event'],
-  'post-item-config': ['baseUrl', 'organizationId', 'browser', 'adminEmail', 'adminPassword', 'eventId'],
   'post-create-activity': ['baseUrl', 'organizationId', 'browser', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
   'create-event-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'event'],
   'post-item-config-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId'],
+  'post-create-activity-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
 };
 
 function redactSensitive(value) {
@@ -188,7 +190,18 @@ function createProxyServer(options = {}) {
       }
 
       if (isFallback) {
-        log('fallback_request', { action, ...redactSensitive(body) });
+        const logSummary = { ...body };
+        if ('event' in logSummary) {
+          logSummary.eventPayload = logSummary.event;
+          delete logSummary.event;
+        }
+        for (const key of ['bidders', 'items', 'quantityItems', 'donationItems']) {
+          if (Array.isArray(logSummary[key])) {
+            logSummary[`${key}Count`] = logSummary[key].length;
+            delete logSummary[key];
+          }
+        }
+        log('fallback_request', { action, ...redactSensitive(logSummary) });
         const missing = FALLBACK_REQUIRED[action].filter((k) => !body[k]);
         if (missing.length) { sendFallbackError(res, 400, `Missing browser fallback fields: ${missing.join(', ')}`); return; }
         const host = isHostAllowed(body.baseUrl || '', allowlist);
@@ -199,16 +212,30 @@ function createProxyServer(options = {}) {
             const result = await runHttpAdmin(action, body, allowlist);
             sendJson(res, 200, result);
           } catch (err) {
-            // eventLikelyCreated must survive serialization: it's the renderer's
-            // signal not to retry via browser fallback and create a duplicate.
-            const extra = err && err.eventLikelyCreated ? { eventLikelyCreated: true } : undefined;
-            sendFallbackError(res, 502, (err && err.message) || 'http admin failed', 'http_admin_error', extra);
+            log('http_admin_error', {
+              action,
+              message: (err && err.message) || 'http admin failed',
+              ...(err && err.requires2FA ? { requires2FA: true } : {}),
+              ...(err && err.eventLikelyCreated ? { eventLikelyCreated: true } : {}),
+            });
+            // eventLikelyCreated prevents duplicate retries; requires2FA tells the
+            // renderer to launch a headed browser for interactive 2FA on any env.
+            const extra = {};
+            if (err && err.eventLikelyCreated) extra.eventLikelyCreated = true;
+            if (err && err.requires2FA) extra.requires2FA = true;
+            sendFallbackError(
+              res,
+              502,
+              (err && err.message) || 'http admin failed',
+              'http_admin_error',
+              Object.keys(extra).length ? extra : undefined,
+            );
           }
           return;
         }
         if (typeof runBrowserFallback !== 'function') { sendFallbackError(res, 501, 'Browser fallback runner is not configured', 'browser_fallback_unavailable'); return; }
         try {
-          const result = await runBrowserFallback({ ...body, action });
+          const result = await runBrowserFallback({ ...body, action }, allowlist);
           sendJson(res, 200, result);
         } catch (err) {
           const timedOut = err && err.code === 'timeout';

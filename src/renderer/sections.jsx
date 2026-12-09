@@ -734,8 +734,8 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
   const disabledStyle = { opacity: ticketPages.enabled ? 1 : 0.45, pointerEvents: ticketPages.enabled ? 'auto' : 'none' };
   const [answerDrafts, setAnswerDrafts] = useState({});
 
-  const commit = (patch) => set(MODEL.normalizeTicketPages({ ...ticketPages, ...patch }));
-  const commitPage = (patch) => commit({ pages: [{ ...page, ...patch }] });
+  const commit = (patch, options) => set(MODEL.normalizeTicketPages({ ...ticketPages, ...patch }), options);
+  const commitPage = (patch, options) => commit({ pages: [{ ...page, ...patch }] }, options);
   const commitSettings = (patch) => commitPage({ settings: { ...page.settings, ...patch } });
   const setPreset = (preset) => {
     if (preset === 'off') {
@@ -749,8 +749,12 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
     const presetPage = MODEL.normalizeTicketPages({ enabled: true, preset, pages: [] }).pages[0];
     commit({ enabled: true, preset, pages: [presetPage] });
   };
-  const updateList = (key, records) => commitPage({ [key]: records });
-  const updateRecord = (key, index, patch) => updateList(key, page[key].map((record, i) => i === index ? { ...record, ...patch } : record));
+  const updateList = (key, records, options) => commitPage({ [key]: records }, options);
+  const updateRecord = (key, index, patch, options) => updateList(key, page[key].map((record, i) => i === index ? { ...record, ...patch } : record), options);
+  // An Availability below what the seeded ticket purchases need is raised (see App.jsx), but only
+  // once the field loses focus, so the number does not change while it is being typed.
+  const typeAvailability = (key, index, value) => updateRecord(key, index, { availability: +value }, { raiseTicketLimits: false });
+  const raiseTicketLimits = () => commit({});
   const addRecord = (key, record) => updateList(key, [...page[key], record]);
   const removeRecord = (key, index) => updateList(key, page[key].filter((_, i) => i !== index));
 
@@ -959,6 +963,11 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
           <div className="help">Basic = one ticket + one sponsor. Full adds underwriting, selections, and questions.</div>
         </div>
         <div className="field">
+          <label>Number of ticket pages</label>
+          <input type="number" min="1" max="30" value={ticketPages.pageCount} onChange={e => commit({ pageCount: +e.target.value })} />
+          <div className="help">Pages 2+ clone this template with suffixed form names (<code>tix2</code>, <code>tix3</code>, …).</div>
+        </div>
+        <div className="field">
           <label>Form name</label>
           <input type="text" value={page.formName} onChange={e => commitPage({ formName: e.target.value })} />
           <div className="help">ClickBid default form is <code>tix</code>.</div>
@@ -1035,7 +1044,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <div className="field"><label>Price</label><input type="number" min="0" value={record.price ?? 0} onChange={e => updateRecord('individualTickets', index, { price: +e.target.value })} /></div>
               <div className="field"><label>FMV</label><input type="number" min="0" value={record.fairMarketValue ?? 0} onChange={e => updateRecord('individualTickets', index, { fairMarketValue: +e.target.value })} /></div>
               <div className="field"><label>Tickets per purchase</label><input type="number" min="0" value={record.ticketsPerPurchase ?? 0} onChange={e => updateRecord('individualTickets', index, { ticketsPerPurchase: +e.target.value })} /></div>
-              <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => updateRecord('individualTickets', index, { availability: +e.target.value })} /></div>
+              <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => typeAvailability('individualTickets', index, e.target.value)} onBlur={raiseTicketLimits} /></div>
               <div className="field"><label>Visible</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('individualTickets', index, { visible: !record.visible })} /></div></div>
               {renderCustomQuestions('individualTickets', record, index)}
             </div>
@@ -1059,7 +1068,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <div className="field"><label>Price</label><input type="number" min="0" value={record.price ?? 0} onChange={e => updateRecord('sponsors', index, { price: +e.target.value })} /></div>
               <div className="field"><label>FMV</label><input type="number" min="0" value={record.fairMarketValue ?? 0} onChange={e => updateRecord('sponsors', index, { fairMarketValue: +e.target.value })} /></div>
               <div className="field"><label>Tickets per purchase</label><input type="number" min="0" value={record.ticketsPerPurchase ?? 0} onChange={e => updateRecord('sponsors', index, { ticketsPerPurchase: +e.target.value })} /></div>
-              <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => updateRecord('sponsors', index, { availability: +e.target.value })} /></div>
+              <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => typeAvailability('sponsors', index, e.target.value)} onBlur={raiseTicketLimits} /></div>
               <div className="field"><label>Visible</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('sponsors', index, { visible: !record.visible })} /></div></div>
               {renderCustomQuestions('sponsors', record, index)}
             </div>

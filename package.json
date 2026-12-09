@@ -29,6 +29,7 @@
     ],
     "asarUnpack": [
       "browser-fallback.cjs",
+      "src/main/clickbid-helpers.cjs",
       "node_modules/playwright/**",
       "node_modules/playwright-core/**",
       "node_modules/@faker-js/**"
@@ -39,7 +40,7 @@
         "to": "ms-playwright",
         "filter": [
           "**/*",
-          "!chromium-*/**"
+          "!chromium_headless_shell-*/**"
         ]
       }
     ],
