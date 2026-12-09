@@ -72,3 +72,24 @@ test('reports verification failure reason', () => {
   }));
   assert.match(report, /Verification: FAILED — count mismatch/);
 });
+
+test('compacts oversized legacy proxy log lines and caps total proxy log section size', () => {
+  const hugeLine = JSON.stringify({
+    ts: '2026-12-06T02:14:17Z',
+    event: 'fallback_request',
+    action: 'post-create-activity-http',
+    bidders: Array.from({ length: 120 }, (_, i) => ({ id: i, email: `bidder.${i}@example.com`, address: '123 Long Street Name' })),
+    items: Array.from({ length: 120 }, (_, i) => ({ id: i, item_name: `Auction Item Number ${i}` })),
+  });
+  const recentLine = JSON.stringify({ ts: '2026-12-09T18:00:00Z', event: 'browser_fallback_exit', returncode: 0 });
+  const report = buildDebugReport(baseArgs({
+    proxyLog: {
+      returned: 2,
+      lines: [hugeLine, recentLine],
+    },
+  }));
+  assert.ok(report.includes('"biddersCount":120'));
+  assert.ok(report.includes('"itemsCount":120'));
+  assert.ok(report.includes('browser_fallback_exit'));
+  assert.ok(report.length < 5000, `expected compact debug report, got ${report.length} chars`);
+});

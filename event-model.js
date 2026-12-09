@@ -17,17 +17,24 @@
     'Vintage','Coastal','Harvest','Winter','Spring','Summer','Autumn',
     'Neon','Rustic','Elegant','Whimsical','Cosmic','Tropical','Frosty',
     'Radiant','Velvet','Lucky','Bold','Hidden','Sacred','Electric','Jade',
-    'Luminous','Candescent','Silver','Ivory','Amber','Sapphire','Opulent',
-    'Lantern','Garden','Riviera','Starry','Civic','Glowing','Majestic',
-    'Elevated','Classic','Regal','Sunset','Dazzling','Polished','Noble',
-    'Shimmering','Festive','Heritage','Dreamy','Merry','Brilliant','Timeless',
+    'Luminous','Silver','Ivory','Amber','Sapphire','Opulent','Civic',
+    'Glowing','Majestic','Classic','Regal','Sunset','Dazzling','Noble',
+    'Shimmering','Festive','Heritage','Brilliant','Timeless','Cobalt',
+    'Crimson','Solstice','Breezy','Vibrant','Botanical','Nordic','Artisan',
+    'Crystalline','Sunlit','Evergreen','Aurora','Marigold','Indigo','Coral',
+    'Platinum','Alpine','Pacific','Atlantic','Southern','Metropolitan',
+    'Orchard','Mirage','Saffron','Opal','Prism','Zenith','Catalyst','Rising',
   ];
 
   const EVENT_MODIFIERS = [
     'Harbor','Garden','River','Crown','Summit','Legacy','Lantern','Horizon',
     'Oasis','Meadow','Terrace','Boulevard','Skyline','Moon','Star','Rose',
     'Pearl','Beacon','Park','Pavilion','Bridge','Hall','Grove','Vista',
-    'Sands','Valley','Heights','Cove','Manor','Plaza','Shore','Gilded',
+    'Valley','Heights','Cove','Manor','Plaza','Shore','Gilded','Pier',
+    'Conservatory','Atrium','Veranda','Orchard','Vineyard','Boardwalk',
+    'Commons','Gallery','Foundry','Lodge','Lighthouse','Canyon','Bluff',
+    'Courtyard','Promenade','Belvedere','Bayside','Lakeside','Hilltop',
+    'Redwood','Cypress','Magnolia','Seaside','Midtown','Waterfront',
   ];
 
   const EVENT_NOUNS = [
@@ -35,10 +42,17 @@
     'Affair','Extravaganza','Banquet','Carnival','Showcase','Rendezvous',
     'Spectacular','Masquerade','Jubilee','Bash','Gathering','Party','Feast',
     'Fair','Fundraiser','Classic','Cruise','Horizons','Dreams','Wonders',
-    'Journey','Symphony','Haven','Rising','Nights','Benefit','Social',
-    'Mixer','Reception','Launch','Parade','Experience','Retreat','Celebration',
-    'Benefit Dinner','Market','Revue','Benefit Bash','Moonlight','Gathering',
+    'Journey','Symphony','Haven','Benefit','Social','Mixer','Reception',
+    'Launch','Parade','Experience','Retreat','Market','Revue','Encore',
+    'Premiere','Invitational','Tasting','Cabaret','Fiesta','Fete','Gala',
+    'Rhapsody','Ovation','Spotlight','Toast','Tournament','Showcase',
+    'Crescendo','Luminary','Salute','Tribute','Mosaic','Harmonies',
   ];
+
+  // Deduplicate pools once so weights stay uniform.
+  const UNIQUE_ADJECTIVES = [...new Set(EVENT_ADJECTIVES)];
+  const UNIQUE_MODIFIERS = [...new Set(EVENT_MODIFIERS)];
+  const UNIQUE_NOUNS = [...new Set(EVENT_NOUNS)];
 
   function pickRandom(list) {
     return list[Math.floor(Math.random() * list.length)];
@@ -46,9 +60,9 @@
 
   function randomEventName() {
     const patternRoll = Math.random();
-    const adjective = pickRandom(EVENT_ADJECTIVES);
-    const modifier = pickRandom(EVENT_MODIFIERS);
-    const noun = pickRandom(EVENT_NOUNS);
+    const adjective = pickRandom(UNIQUE_ADJECTIVES);
+    const modifier = pickRandom(UNIQUE_MODIFIERS);
+    const noun = pickRandom(UNIQUE_NOUNS);
 
     if (patternRoll < 0.34) {
       return `${adjective} ${noun}`;
@@ -116,6 +130,13 @@
     const requestedOnCallDate = basics.onCallDate || endDate;
     const onCallDate = minDateOnly(maxDateOnly(requestedOnCallDate, startDate), endDate) || endDate;
     return { startDate, endDate, onCallDate };
+  }
+
+  function buildAdminEventUrl(baseUrl, eventSlug) {
+    const slug = String(eventSlug || '').trim();
+    const cleanBaseUrl = trimTrailingSlash(baseUrl);
+    if (!slug || !cleanBaseUrl) return '';
+    return `${cleanBaseUrl}/app/public/admin/${encodeURIComponent(slug)}/manage-bidders`;
   }
 
   function buildPublicEventUrl(baseUrl, eventSlug, formName = '') {
@@ -913,6 +934,12 @@
     'Benjamin','Samantha','Samuel','Katherine','Raymond','Christine','Gregory','Debra',
     'Frank','Rachel','Alexander','Carolyn','Patrick','Janet','Jack','Catherine',
     'Dennis','Maria','Jerry','Heather','Tyler','Diane','Aaron','Ruth',
+    'Maya','Liam','Olivia','Noah','Sophia','Lucas','Chloe','Ethan',
+    'Zoe','Mason','Hannah','Logan','Aria','Caleb','Nora','Owen',
+    'Elena','Julian','Avery','Leo','Scarlett','Wyatt','Hazel','Miles',
+    'Clara','Nolan','Audrey','Ezra','Stella','Mateo','Lydia','Theo',
+    'Naomi','Camila','Gavin','Mila','Cole','Ruby','Hudson','Ivy',
+    'Devon','Tessa','Roman','Sienna','Xavier','Priya','Kieran','Simone',
   ];
   const FAKE_LAST_NAMES = [
     'Smith','Johnson','Williams','Brown','Jones','Garcia','Miller','Davis',
@@ -927,18 +954,25 @@
     'Bailey','Reed','Kelly','Howard','Ramos','Kim','Cox','Ward',
     'Richardson','Watson','Brooks','Chavez','Wood','James','Bennett','Gray',
     'Mendoza','Ruiz','Hughes','Price','Alvarez','Castillo','Sanders','Patel',
-    'Myers','Long','Ross','Foster','Jimenez','Powell',
+    'Myers','Long','Ross','Foster','Jimenez','Powell','Sullivan','Wallace',
+    'Chen','Kowalski','Okafor','Delgado','Vargas','Houghton','Mercer','Whitaker',
+    'Caldwell','Sutton','Harrington','Bauer','Nakamura','Sinclair','Gallagher','Benson',
+    'Fletcher','Holloway','Vance','Romero','Donovan','Keller','Harmon','Cunningham',
+    'Montgomery','Bishop','Rowland','Dalton','McAllister','Serrano','Walsh','Larson',
   ];
   const FAKE_STREET_NAMES = [
     'Oak','Maple','Cedar','Pine','Elm','Birch','Walnut','Willow',
     'Spruce','Ash','Cherry','Laurel','Hickory','Chestnut','Sycamore','Magnolia',
     'Peach','Poplar','Cypress','Hazel','Juniper','Aspen','Dogwood','Redwood',
+    'Alder','Hawthorn','Linden','Sequoia','Banyan','Olive','Acacia','Sassafras',
   ];
-  const FAKE_STREET_SUFFIXES = ['St','Ave','Blvd','Dr','Ln','Ct','Way','Rd'];
+  const FAKE_STREET_SUFFIXES = ['St','Ave','Blvd','Dr','Ln','Ct','Way','Rd','Pl','Ter'];
   const FAKE_CITIES = [
     'Springfield','Franklin','Clinton','Georgetown','Salem','Madison',
     'Arlington','Burlington','Manchester','Oxford','Cambridge','Rochester',
     'Henderson','Kingston','Dover','Fairfield','Winston','Hamilton',
+    'Asheville','Savannah','Boulder','Saratoga','Naperville','Charleston',
+    'Tacoma','Annapolis','Pasadena','Flagstaff','Bozeman','Portsmouth',
   ];
   const FAKE_STATES = [
     'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA','HI','ID','IL','IN',
@@ -947,11 +981,16 @@
     'TX','UT','VT','VA','WA','WV','WI','WY',
   ];
 
+  // Fresh per-session starting offset so realistic bidder lists vary across launches
+  // without flickering on UI re-renders within the same session.
+  const FAKE_BIDDER_SESSION_OFFSET = Math.floor(Math.random() * 997);
+
   let _fakeIndex = 0;
   function fakeBidder(bidderNumber, config) {
-    const i = _fakeIndex++;
-    const first = FAKE_FIRST_NAMES[i % FAKE_FIRST_NAMES.length];
-    const last = FAKE_LAST_NAMES[(i * 7 + 3) % FAKE_LAST_NAMES.length];
+    const step = _fakeIndex++;
+    const i = step + FAKE_BIDDER_SESSION_OFFSET;
+    const first = FAKE_FIRST_NAMES[(i * 5 + 1) % FAKE_FIRST_NAMES.length];
+    const last = FAKE_LAST_NAMES[(i * 11 + 3 + Math.floor(step / FAKE_FIRST_NAMES.length)) % FAKE_LAST_NAMES.length];
     const streetNum = 100 + ((i * 13 + 7) % 9900);
     const street = FAKE_STREET_NAMES[(i * 11) % FAKE_STREET_NAMES.length];
     const suffix = FAKE_STREET_SUFFIXES[(i * 3) % FAKE_STREET_SUFFIXES.length];
@@ -1251,6 +1290,37 @@
     return { pages: prunedPages, drops };
   }
 
+  function pruneTicketPagesForItems(ticketPages, itemSection) {
+    const normalizedTp = normalizeTicketPages(ticketPages);
+    const normalizedItems = normalizeItemSection(itemSection);
+    const bulk = normalizedItems.bulk || {};
+    const silentCount = Math.max(0, Number(bulk.silentCount) || 0);
+    const liveCount = Math.max(0, Number(bulk.liveCount) || 0);
+    const donationCount = Math.max(0, Number(bulk.donationCount) || 0);
+    const quantityCount = Math.max(0, Number(bulk.quantityCount) || 0);
+    const donationStart = silentCount + liveCount;
+    const quantityStart = donationStart + donationCount;
+    const bulkDonationItems = Array.from({ length: donationCount }, (_, idx) => ({ bulkIndex: donationStart + idx }));
+    const bulkQuantityItems = Array.from({ length: quantityCount }, (_, idx) => ({ bulkIndex: quantityStart + idx }));
+    const exactRecords = normalizeExactItemRecords(normalizedItems.exact?.records);
+    const exactQuantityItems = exactRecords
+      .map((item, exactIndex) => ({ ...item, exactIndex }))
+      .filter((item) => item.item_type_id === ITEM_TYPE_IDS.quantity);
+    const exactDonationItems = exactRecords
+      .map((item, exactIndex) => ({ ...item, exactIndex }))
+      .filter((item) => item.item_type_id === ITEM_TYPE_IDS.donation);
+    const { pages, drops } = pruneTicketPageItemSelections(normalizedTp.pages, {
+      bulkQuantityItems,
+      exactQuantityItems,
+      bulkDonationItems,
+      exactDonationItems,
+    });
+    return {
+      ticketPages: { ...normalizedTp, pages },
+      drops,
+    };
+  }
+
   function buildRecipe(config) {
     const safeSlug = slugifyForClickBid(config.basics.slug || config.basics.name);
     const eventSchedule = normalizeEventSchedule(config.basics);
@@ -1388,6 +1458,13 @@
     const source = importedRecipe || {};
     const envId = source.environment?.id || source.environment || currentConfig.api.env;
     const apiPatch = environmentPatch(envId);
+    const envChanged = apiPatch.env !== currentConfig.api.env;
+    const savedProfiles = normalizeSavedProfiles(currentConfig.api.savedProfiles);
+    const selectedProfileByEnv = normalizeSelectedProfileMap(currentConfig.api.selectedProfileByEnv);
+    const resolvedTargetProfile = envChanged
+      ? resolveSelectedProfile(savedProfiles, selectedProfileByEnv, apiPatch.env)
+      : null;
+    const matchedProfile = resolvedTargetProfile?.selectedProfile || null;
     const importedBasics = {
       ...currentConfig.basics,
       ...(source.event || {}),
@@ -1400,15 +1477,17 @@
       api: {
         ...currentConfig.api,
         ...apiPatch,
-        organizationId: currentConfig.api.organizationId,
-        orgToken: currentConfig.api.orgToken,
+        organizationId: matchedProfile ? matchedProfile.organizationId : currentConfig.api.organizationId,
+        orgToken: matchedProfile ? matchedProfile.orgToken : currentConfig.api.orgToken,
         browser: currentConfig.api.browser,
         adminEmail: currentConfig.api.adminEmail,
         adminPassword: currentConfig.api.adminPassword,
         savedProfiles: currentConfig.api.savedProfiles,
-        selectedProfileId: currentConfig.api.selectedProfileId,
-        selectedProfileByEnv: currentConfig.api.selectedProfileByEnv,
-        profileLabel: currentConfig.api.profileLabel,
+        selectedProfileId: matchedProfile ? resolvedTargetProfile.selectedProfileId : currentConfig.api.selectedProfileId,
+        selectedProfileByEnv: matchedProfile
+          ? { ...selectedProfileByEnv, [apiPatch.env]: resolvedTargetProfile.selectedProfileId }
+          : currentConfig.api.selectedProfileByEnv,
+        profileLabel: matchedProfile ? (matchedProfile.label || '') : currentConfig.api.profileLabel,
       },
       basics: {
         ...importedBasics,
@@ -1417,7 +1496,10 @@
       bidders: normalizeBidderSection(source.bidders || currentConfig.bidders),
       items: normalizeItemSection(source.items || currentConfig.items),
       auctionSettings: normalizeAuctionSettings(source.auctionSettings || currentConfig.auctionSettings, normalizeBidderSection(source.bidders || currentConfig.bidders)),
-      ticketPages: normalizeTicketPages(source.ticketPages || currentConfig.ticketPages),
+      ticketPages: pruneTicketPagesForItems(
+        source.ticketPages || currentConfig.ticketPages,
+        source.items || currentConfig.items,
+      ).ticketPages,
       postCreateActivity: normalizePostCreateActivity(source.postCreateActivity || currentConfig.postCreateActivity, source.ticketPages || currentConfig.ticketPages),
     };
   }
@@ -1726,7 +1808,7 @@
           ? postCreateActivity.donationActivity.donationCount
           : 0,
       },
-      adminUrl: `${trimTrailingSlash(recipe.environment.baseUrl || recipe.environment.adminBaseUrl)}/events/${recipe.event.slug}`,
+      adminUrl: buildAdminEventUrl(recipe.environment.baseUrl || recipe.environment.adminBaseUrl, recipe.event.slug),
       publicUrl: buildPublicEventUrl(
         recipe.environment.baseUrl || recipe.environment.publicBaseUrl,
         recipe.event.slug,
@@ -1735,7 +1817,7 @@
     };
   }
 
-  function apiProxyCall(proxyUrl, targetUrl, method, headers, body) {
+  function apiProxyCall(proxyUrl, targetUrl, method, headers, body, options = {}) {
     const payload = { url: targetUrl, method: method || 'GET', headers: headers || {} };
     if (body !== undefined && body !== null) {
       payload.body = typeof body === 'string' ? body : JSON.stringify(body);
@@ -1744,6 +1826,7 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      ...(options?.signal ? { signal: options.signal } : {}),
     }).then(async resp => {
       let data;
       try {
@@ -1817,11 +1900,12 @@
     return `${base}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
   }
 
-  async function postFallbackTool(proxyUrl, path, payload, errorPrefix, { carryEventLikelyCreated = false } = {}) {
+  async function postFallbackTool(proxyUrl, path, payload, errorPrefix, { carryEventLikelyCreated = false, signal } = {}) {
     const response = await fetch(proxyToolUrl(proxyUrl, path), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
+      ...(signal ? { signal } : {}),
     });
 
     let data;
@@ -1837,21 +1921,39 @@
     const err = new Error(data?.message || data?.error || `${errorPrefix} failed with HTTP ${response.status}`);
     if (carryEventLikelyCreated && data?.eventLikelyCreated) err.eventLikelyCreated = true;
     if (data?.requires2FA) err.requires2FA = true;
+    if (data?.cancelled || data?.error === 'run_cancelled' || response.status === 499) {
+      err.cancelled = true;
+      err.name = 'AbortError';
+    }
     throw err;
   }
 
-  const browserFallbackCaptureSession = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/capture-session', payload, 'Browser 2FA login');
-  const browserFallbackCreateEvent = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/create-event', payload, 'Browser fallback');
-  const httpCreateEvent = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/create-event-http', payload, 'HTTP create', { carryEventLikelyCreated: true });
-  const httpApplyPostItemConfig = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config');
-  const httpApplyPostCreateActivity = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/post-create-activity-http', payload, 'HTTP post-create activity');
-  const browserFallbackApplyPostCreateActivity = (proxyUrl, payload) =>
-    postFallbackTool(proxyUrl, '/fallback/post-create-activity', payload, 'Browser fallback post-create activity');
+  async function cancelFallbackRun(proxyUrl, runId) {
+    if (!proxyUrl || !runId) return { ok: false };
+    try {
+      const resp = await fetch(proxyToolUrl(proxyUrl, '/fallback/cancel'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId }),
+      });
+      return await resp.json().catch(() => ({ ok: resp.ok }));
+    } catch (_) {
+      return { ok: false };
+    }
+  }
+
+  const browserFallbackCaptureSession = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/capture-session', payload, 'Browser 2FA login', opts);
+  const browserFallbackCreateEvent = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event', payload, 'Browser fallback', opts);
+  const httpCreateEvent = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event-http', payload, 'HTTP create', { ...(opts || {}), carryEventLikelyCreated: true });
+  const httpApplyPostItemConfig = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config', opts);
+  const httpApplyPostCreateActivity = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity-http', payload, 'HTTP post-create activity', opts);
+  const browserFallbackApplyPostCreateActivity = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity', payload, 'Browser fallback post-create activity', opts);
 
   return {
     DEFAULT_CONFIG,
@@ -1868,9 +1970,11 @@
     browserFallbackCaptureSession,
     browserFallbackApplyPostCreateActivity,
     browserFallbackCreateEvent,
+    cancelFallbackRun,
     httpCreateEvent,
     httpApplyPostItemConfig,
     httpApplyPostCreateActivity,
+    buildAdminEventUrl,
     buildPublicEventUrl,
     buildRecipe,
     environmentPatch,
@@ -1890,6 +1994,7 @@
     normalizePostCreateActivity,
     normalizeTicketPages,
     pruneTicketPageItemSelections,
+    pruneTicketPagesForItems,
     findUnsupportedTicketPurchasePayments,
     proxyToolUrl,
     raiseTicketAvailabilityForPurchases,

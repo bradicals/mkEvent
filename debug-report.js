@@ -3,6 +3,42 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.DebugReport = api;
 })(typeof window !== 'undefined' ? window : globalThis, function () {
+  const MAX_PROXY_LINE_CHARS = 3000;
+  const MAX_PROXY_SECTION_CHARS = 45000;
+
+  function compactProxyLine(line) {
+    const text = String(line || '');
+    if (text.length <= MAX_PROXY_LINE_CHARS) return text;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const key of ['bidders', 'items', 'quantityItems', 'donationItems']) {
+          if (Array.isArray(parsed[key])) {
+            parsed[`${key}Count`] = parsed[key].length;
+            delete parsed[key];
+          }
+        }
+        const compacted = JSON.stringify(parsed);
+        if (compacted.length <= MAX_PROXY_LINE_CHARS) return compacted;
+        return `${compacted.slice(0, MAX_PROXY_LINE_CHARS)}… [+${compacted.length - MAX_PROXY_LINE_CHARS} chars]`;
+      }
+    } catch (_) { /* fall through to plain slice */ }
+    return `${text.slice(0, MAX_PROXY_LINE_CHARS)}… [+${text.length - MAX_PROXY_LINE_CHARS} chars]`;
+  }
+
+  function compactProxyLines(rawLines) {
+    const kept = [];
+    let totalChars = 0;
+    for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+      const line = compactProxyLine(rawLines[i]);
+      if (kept.length > 0 && totalChars + line.length + 1 > MAX_PROXY_SECTION_CHARS) break;
+      kept.push(line);
+      totalChars += line.length + 1;
+    }
+    kept.reverse();
+    return kept;
+  }
+
   function buildDebugReport({ appVersion, generatedAt, recipe, result, error, lines, proxyLog }) {
     const failed = Boolean(error);
     const env = recipe?.environment || {};
@@ -32,10 +68,13 @@
 
     let proxySection;
     if (proxyLog && Array.isArray(proxyLog.lines) && proxyLog.lines.length) {
+      const compacted = compactProxyLines(proxyLog.lines);
+      const omitted = proxyLog.lines.length - compacted.length;
+      const suffix = omitted > 0 ? `, ${omitted} older omitted` : '';
       proxySection = [
         '',
-        `=== Proxy log (last ${proxyLog.lines.length}) ===`,
-        ...proxyLog.lines,
+        `=== Proxy log (last ${compacted.length}${suffix}) ===`,
+        ...compacted,
       ];
     } else if (proxyLog && Array.isArray(proxyLog.lines)) {
       proxySection = ['', '=== Proxy log: empty (no entries yet) ==='];

@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('mkEventDesktop', {
     minimize: () => ipcRenderer.send('window:minimize'),
     maximizeToggle: () => ipcRenderer.send('window:maximize-toggle'),
     close: () => ipcRenderer.send('window:close'),
+    setTheme: (theme) => ipcRenderer.send('window:set-theme', theme),
     onMaximizedChange: (callback) => {
       const listener = (_event, isMaximized) => callback(isMaximized);
       ipcRenderer.on('window:maximized', listener);

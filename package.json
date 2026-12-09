@@ -23,6 +23,7 @@
     "files": [
       "dist/**/*",
       "src/main/**/*",
+      "!src/main/**/*.test.*",
       "src/preload/**/*",
       "browser-fallback.cjs",
       "package.json"

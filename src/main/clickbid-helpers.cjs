@@ -108,6 +108,13 @@ function buildTicketPagePlans(ticketPages) {
   });
 }
 
+function adminEventUrl(baseUrl, eventSlug) {
+  const slug = String(eventSlug || '').trim();
+  const cleanBase = String(baseUrl || '').replace(/\/$/, '');
+  if (!slug || !cleanBase) return '';
+  return `${cleanBase}/app/public/admin/${encodeURIComponent(slug)}/manage-bidders`;
+}
+
 function ticketPagePublicUrl(baseUrl, eventSlug, formName) {
   const slug = String(eventSlug || '').trim();
   if (!slug || !baseUrl) return '';
@@ -167,10 +174,12 @@ function resolveSelectionSelectable(selection, createdTargets, ticketFormId) {
 let lazyFaker = null;
 const checkoutPersonCache = new Map();
 const usedCheckoutNames = new Set();
+const CHECKOUT_SEED_BASE = crypto.randomInt(10000, 9000000);
 
 function getFaker() {
   if (!lazyFaker) {
-    lazyFaker = require('@faker-js/faker').fakerEN_US;
+    // Load only the US English locale instead of the root barrel (~300ms vs ~6s).
+    lazyFaker = require('@faker-js/faker/locale/en_US').faker;
   }
   return lazyFaker;
 }
@@ -181,7 +190,7 @@ function buildCheckoutPerson(index) {
   if (cached) return { ...cached };
 
   const faker = getFaker();
-  faker.seed(10000 + normalizedIndex);
+  faker.seed(CHECKOUT_SEED_BASE + normalizedIndex);
   let firstName = faker.person.firstName();
   let lastName = faker.person.lastName();
   let fullName = `${firstName} ${lastName}`;
@@ -657,6 +666,7 @@ module.exports = {
   mapWithConcurrency,
   withRetry,
   buildTicketPagePlans,
+  adminEventUrl,
   ticketPagePublicUrl,
   extractCreatedTicketId,
   resolveSelectionSelectable,

@@ -47,10 +47,14 @@
   --chip-bg:       #f1f5f9;
   --chip-fg:       #0080cc;
 
-  /* Semantic — success block on the run overlay */
+  /* Semantic — success / status / controls */
   --ok-bg:         #f0fdf4;
   --ok-border:     #bbf7d0;
   --ok-fg:         #166534;
+  --err-bg:        #fef2f2;
+  --err-fg:        #b91c1c;
+  --info-fg:       #1d4ed8;
+  --switch-off:    #cbd5e1;
   --req:           #dc2626;   /* required-field asterisk */
 
   /* Misc */
@@ -91,6 +95,10 @@
   --ok-bg:         rgba(123, 193, 34, 0.12);
   --ok-border:     rgba(123, 193, 34, 0.40);
   --ok-fg:         #a9e06d;
+  --err-bg:        rgba(248, 113, 113, 0.14);
+  --err-fg:        #fca5a5;
+  --info-fg:       #57c0ff;
+  --switch-off:    #3a5878;
   --req:           #f87171;
 
   --scheme:        dark;

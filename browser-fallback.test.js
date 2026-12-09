@@ -225,9 +225,6 @@ test('gotoResolvedPublicTicketPage navigates directly without admin discovery', 
     goto: async (url, options) => {
       calls.push(['goto', url, options]);
     },
-    waitForLoadState: async (state, options) => {
-      calls.push(['waitForLoadState', state, options]);
-    },
     url: () => 'https://event.cbo.bid',
     getByRole: () => ({
       isVisible: async () => false,
@@ -236,9 +233,7 @@ test('gotoResolvedPublicTicketPage navigates directly without admin discovery', 
 
   await fallback.gotoResolvedPublicTicketPage(fakePage, 'https://event.cbo.bid');
 
-  assert.deepEqual(calls[0], ['goto', 'https://event.cbo.bid', { waitUntil: 'load' }]);
-  assert.equal(calls[1][0], 'waitForLoadState');
-  assert.equal(calls[1][1], 'networkidle');
+  assert.deepEqual(calls, [['goto', 'https://event.cbo.bid', { waitUntil: 'domcontentloaded' }]]);
 });
 
 test('findOrganizationEventBySlug recovers event id from org event cards', async () => {
@@ -1180,4 +1175,83 @@ test('createReusableCheckoutWorkerPool accepts a Browser directly and closes par
   };
   await assert.rejects(() => fallback.createReusableCheckoutWorkerPool(fakeBrowser, 2, { blockNonEssential: false }), /boom on second slot/);
   assert.equal(closed, 1, 'partial contexts must be closed if slot creation fails');
+});
+
+test('setCheckoutWindowState hides off-screen and restores onscreen via CDP and focuses on normal', async () => {
+  const calls = [];
+  let detached = 0;
+  let broughtToFront = 0;
+  const fakePage = {
+    bringToFront: async () => { broughtToFront += 1; },
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method, params) => {
+          calls.push([method, params]);
+          if (method === 'Browser.getWindowForTarget') return { windowId: 42 };
+          return {};
+        },
+        detach: async () => { detached += 1; },
+      }),
+    }),
+  };
+
+  assert.equal(await fallback.setCheckoutWindowState(fakePage, 'hidden'), true);
+  assert.equal(broughtToFront, 0);
+  assert.equal(await fallback.setCheckoutWindowState(fakePage, 'normal'), true);
+  assert.equal(broughtToFront, 1);
+  assert.equal(detached, 2);
+  assert.deepEqual(calls, [
+    ['Browser.getWindowForTarget', undefined],
+    ['Browser.setWindowBounds', { windowId: 42, bounds: { left: -32000, top: -32000, width: 1280, height: 900, windowState: 'normal' } }],
+    ['Browser.getWindowForTarget', undefined],
+    ['Browser.setWindowBounds', { windowId: 42, bounds: { left: 120, top: 80, width: 1280, height: 900, windowState: 'normal' } }],
+  ]);
+});
+
+test('completeTicketCheckout keeps window hidden when no reCAPTCHA appears and reveals it when one does', async () => {
+  const originalKey = process.env.TYPESAFE_API_KEY;
+  delete process.env.TYPESAFE_API_KEY;
+  try {
+    const makePage = ({ captchaAppears }) => {
+      const boundsLog = [];
+      let confirmWaitCount = 0;
+      return {
+        boundsLog,
+        bringToFront: async () => {},
+        context: () => ({
+          newCDPSession: async () => ({
+            send: async (method, params) => {
+              if (method === 'Browser.getWindowForTarget') return { windowId: 7 };
+              if (method === 'Browser.setWindowBounds') boundsLog.push(params.bounds.left);
+              return {};
+            },
+            detach: async () => {},
+          }),
+        }),
+        locator: (selector) => {
+          if (selector === 'button.submit-payment') return { scrollIntoViewIfNeeded: async () => {}, click: async () => {} };
+          if (selector === '#confirmation-modal') return { waitFor: async () => {} };
+          return { click: async () => {} };
+        },
+        evaluate: async () => '',
+        waitForSelector: () => (captchaAppears ? Promise.resolve({}) : new Promise(() => {})),
+        waitForURL: () => {
+          confirmWaitCount += 1;
+          if (captchaAppears && confirmWaitCount === 1) return new Promise(() => {});
+          return Promise.resolve();
+        },
+        getByRole: () => ({ waitFor: async () => {} }),
+      };
+    };
+
+    const cleanPage = makePage({ captchaAppears: false });
+    await fallback.completeTicketCheckout(cleanPage, { interactiveRecaptcha: true, hideUntilCaptcha: true });
+    assert.deepEqual(cleanPage.boundsLog, [], 'window must stay off-screen when no reCAPTCHA appears');
+
+    const captchaPage = makePage({ captchaAppears: true });
+    await fallback.completeTicketCheckout(captchaPage, { interactiveRecaptcha: true, hideUntilCaptcha: true });
+    assert.deepEqual(captchaPage.boundsLog, [120, -32000], 'window should snap onscreen on reCAPTCHA and hide off-screen once confirmed');
+  } finally {
+    if (originalKey !== undefined) process.env.TYPESAFE_API_KEY = originalKey;
+  }
 });

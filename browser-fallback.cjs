@@ -17,6 +17,7 @@ const {
   mapWithConcurrency,
   withRetry,
   buildTicketPagePlans,
+  adminEventUrl,
   ticketPagePublicUrl,
   resolveSelectionSelectable,
   buildCheckoutPerson,
@@ -54,7 +55,7 @@ const API_TICKET_PURCHASE_CONCURRENCY = 4;
 // rate-limits show up (lower it) or the host can handle more (raise it).
 const CREDIT_CARD_TICKET_PURCHASE_CONCURRENCY = Math.max(
   1,
-  Number(process.env.MKEVENT_CC_PURCHASE_CONCURRENCY) || 4,
+  Number(process.env.MKEVENT_CC_PURCHASE_CONCURRENCY) || 6,
 );
 // How long to wait for the public checkout's "Add" control to render before
 // giving up on a browser ticket purchase. ponytail: short, non-retryable — when
@@ -244,8 +245,10 @@ function elapsedSeconds(startedAt) {
 
 async function acceptCookieBannerIfPresent(page) {
   const acceptButton = page.getByRole('button', { name: 'Accept' });
-  if (await acceptButton.isVisible({ timeout: 2000 }).catch(() => false)) {
-    await acceptButton.click().catch(() => undefined);
+  if (typeof acceptButton.count === 'function' && await acceptButton.count() === 0) return;
+  const target = typeof acceptButton.first === 'function' ? acceptButton.first() : acceptButton;
+  if (await target.isVisible({ timeout: 250 }).catch(() => false)) {
+    await target.click({ timeout: 1000 }).catch(() => undefined);
   }
 }
 
@@ -253,10 +256,67 @@ async function gotoResolvedPublicTicketPage(page, publicUrl) {
   if (!publicUrl) {
     throw new Error('Cannot open public ticket checkout because no public ticket URL was resolved.');
   }
-  await page.goto(publicUrl, { waitUntil: 'load' });
-  await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
+  // Use domcontentloaded instead of load + 10s networkidle — Stripe/analytics beacons
+  // keep network active for seconds, while setTicketQuantityByIndex already waits for
+  // the rendered "Add" button before interacting.
+  await page.goto(publicUrl, { waitUntil: 'domcontentloaded' });
   process.stderr.write(`[fallback] Public ticket checkout landed at: ${page.url()}\n`);
   await acceptCookieBannerIfPresent(page);
+}
+
+// Keep headed CC checkout windows off-screen in normal state rather than minimized:
+// Windows DWM throttles requestAnimationFrame on minimized windows (~1Hz), which
+// makes Playwright's actionability checks slow down every click. Moving the window
+// off-screen at (-32000, -32000) keeps full 60fps rendering while staying invisible
+// across any monitor layout, and snaps it back onscreen if a CAPTCHA appears.
+const HIDDEN_WINDOW_BOUNDS = Object.freeze({ left: -32000, top: -32000, width: 1280, height: 900, windowState: 'normal' });
+const VISIBLE_WINDOW_BOUNDS = Object.freeze({ left: 120, top: 80, width: 1280, height: 900, windowState: 'normal' });
+
+async function setCheckoutWindowState(page, mode) {
+  try {
+    const context = typeof page?.context === 'function' ? page.context() : null;
+    if (!context || typeof context.newCDPSession !== 'function') return false;
+    const cdp = await context.newCDPSession(page);
+    try {
+      const target = await cdp.send('Browser.getWindowForTarget');
+      const windowId = target?.windowId;
+      if (!windowId) return false;
+      const isHide = mode === 'hidden' || mode === 'minimized';
+      const bounds = isHide ? { ...HIDDEN_WINDOW_BOUNDS } : { ...VISIBLE_WINDOW_BOUNDS };
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds });
+      if (!isHide && typeof page.bringToFront === 'function') {
+        await page.bringToFront().catch(() => undefined);
+      }
+      return true;
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+function shouldBlockAnalyticsOrMedia(urlStr, resourceType) {
+  const type = String(resourceType || '').toLowerCase();
+  const url = String(urlStr || '').toLowerCase();
+  if (
+    url.includes('stripe.com')
+    || url.includes('stripe.network')
+    || url.includes('recaptcha')
+    || url.includes('gstatic.com')
+    || url.includes('google.com')
+    || url.includes('googleapis.com')
+  ) {
+    return false;
+  }
+  return type === 'media'
+    || type === 'font'
+    || url.includes('googletagmanager.com')
+    || url.includes('google-analytics.com')
+    || url.includes('doubleclick.net')
+    || url.includes('hotjar.com')
+    || url.includes('intercom.io')
+    || url.includes('connect.facebook.net');
 }
 
 function shouldBlockNonEssentialResource(urlStr, resourceType) {
@@ -282,7 +342,7 @@ function shouldBlockNonEssentialResource(urlStr, resourceType) {
   return false;
 }
 
-async function createReusableCheckoutWorkerPool(browserOrPage, size, { blockNonEssential = true } = {}) {
+async function createReusableCheckoutWorkerPool(browserOrPage, size, { blockNonEssential = true, hideUntilCaptcha = false } = {}) {
   const browser = typeof browserOrPage?.newContext === 'function'
     ? browserOrPage
     : (typeof browserOrPage?.context === 'function' && typeof browserOrPage.context()?.browser === 'function'
@@ -297,26 +357,43 @@ async function createReusableCheckoutWorkerPool(browserOrPage, size, { blockNonE
   const waiters = [];
   let closed = false;
 
-  try {
-    for (let i = 0; i < slotCount; i += 1) {
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      if (blockNonEssential && typeof context.route === 'function') {
+  const createSlot = async () => {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      if (typeof context.route === 'function') {
+        const shouldBlock = blockNonEssential ? shouldBlockNonEssentialResource : shouldBlockAnalyticsOrMedia;
         await context.route('**/*', (route) => {
           const req = route.request();
-          if (shouldBlockNonEssentialResource(req.url(), req.resourceType())) {
+          if (shouldBlock(req.url(), req.resourceType())) {
             return route.abort();
           }
           return route.continue();
         });
       }
       const page = await context.newPage();
-      const slot = { context, page };
-      idle.push(slot);
-      all.push(slot);
+      if (hideUntilCaptcha) {
+        await setCheckoutWindowState(page, 'hidden');
+      }
+      return { context, page };
+    } catch (err) {
+      await context.close().catch(() => undefined);
+      throw err;
     }
-  } catch (err) {
+  };
+
+  const settled = await Promise.allSettled(Array.from({ length: slotCount }, () => createSlot()));
+  let firstError = null;
+  for (const entry of settled) {
+    if (entry.status === 'fulfilled') {
+      all.push(entry.value);
+      idle.push(entry.value);
+    } else if (!firstError) {
+      firstError = entry.reason;
+    }
+  }
+  if (firstError) {
     await Promise.all(all.map((slot) => slot.context.close().catch(() => undefined)));
-    throw err;
+    throw firstError;
   }
 
   return {
@@ -331,10 +408,16 @@ async function createReusableCheckoutWorkerPool(browserOrPage, size, { blockNonE
       if (typeof slot.page.url === 'function' && slot.page.url() !== 'about:blank' && typeof slot.page.goto === 'function') {
         await slot.page.goto('about:blank').catch(() => undefined);
       }
+      if (hideUntilCaptcha) {
+        await setCheckoutWindowState(slot.page, 'hidden');
+      }
       return slot;
     },
     release(slot) {
       if (closed) return;
+      if (hideUntilCaptcha) {
+        setCheckoutWindowState(slot.page, 'hidden').catch(() => undefined);
+      }
       if (waiters.length > 0) {
         waiters.shift().resolve(slot);
       } else {
@@ -495,41 +578,153 @@ async function fillVisibleGuestCard(page, person, advanceAfterFill = true, cardL
   }
 }
 
+// Batch-fill all guest cards in a single DOM pass (eliminates ~80 serial Playwright IPC
+// round trips on 8-guest sponsor purchases) while dispatching real input/change/blur events.
+// Returns true if every card was filled cleanly, or false to fall back to Playwright locators.
+async function fillGuestCardsFast(page, sectionSelector, guests) {
+  if (typeof page.evaluate !== 'function' || !Array.isArray(guests) || guests.length === 0) return false;
+  try {
+    return await page.evaluate(({ selector, people }) => {
+      const setControlValue = (el, value) => {
+        if (!el) return false;
+        const proto = el.tagName === 'SELECT'
+          ? HTMLSelectElement.prototype
+          : el.tagName === 'TEXTAREA'
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, value);
+        else el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      };
+      const scoped = selector ? Array.from(document.querySelectorAll(`${selector} .guest-card`)) : [];
+      const cards = scoped.length ? scoped : Array.from(document.querySelectorAll('.guest-card'));
+      if (!cards.length) return false;
+      for (let i = 0; i < cards.length; i += 1) {
+        const card = cards[i];
+        const person = people[i] || people[people.length - 1];
+        const first = card.querySelector('input[name="first-name"]');
+        const last = card.querySelector('input[name="last-name"]');
+        const email = card.querySelector('input[name="email"]');
+        const phone = card.querySelector('input[name="phone"]');
+        if (!first || !last || !email || !phone) return false;
+        setControlValue(first, person.firstName);
+        setControlValue(last, person.lastName);
+        setControlValue(email, person.email);
+        setControlValue(phone, person.phone);
+        const sel = card.querySelector('select[name="selection"]');
+        if (sel && sel.options && sel.options.length > 1) {
+          sel.selectedIndex = 1;
+          sel.dispatchEvent(new Event('input', { bubbles: true }));
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          const notes = card.querySelector('.selection-notes');
+          if (notes) setControlValue(notes, 'Seeded by mkEvent');
+        }
+        const required = card.querySelectorAll('.custom-question-response[data-required]');
+        for (const req of required) {
+          if (req.tagName === 'SELECT') {
+            if (req.options && req.options.length > 1) {
+              req.selectedIndex = 1;
+              req.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          } else {
+            setControlValue(req, 'Seeded by mkEvent');
+          }
+        }
+      }
+      return true;
+    }, { selector: sectionSelector, people: guests });
+  } catch (_) {
+    return false;
+  }
+}
+
 async function fillPurchaserDetails(page, person) {
+  // Fast single-DOM pass for standard ClickBid purchaser inputs, firing input/change/focusout/blur
+  // so SendGrid email validation and payment validation react identically to manual typing.
+  const fastFilled = typeof page.evaluate === 'function'
+    ? await page.evaluate((p) => {
+      const scope = document.querySelector('section.payment') || document;
+      const setVal = (el, val, fireFocusOut = false) => {
+        if (!el) return false;
+        const proto = el.tagName === 'SELECT'
+          ? HTMLSelectElement.prototype
+          : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (fireFocusOut) el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      };
+      const first = scope.querySelector('input[name="purchaser-first-name"]');
+      const last = scope.querySelector('input[name="purchaser-last-name"]');
+      const email = scope.querySelector('input[name="purchaser-email"]');
+      const phone = scope.querySelector('input[name="purchaser-phone"]');
+      if (!first || !last || !email || !phone) return false;
+      setVal(first, p.firstName);
+      setVal(last, p.lastName);
+      setVal(email, p.email, true);
+      setVal(phone, p.phone);
+      const addr = scope.querySelector('input[name="purchaser-address"]');
+      if (addr) setVal(addr, p.address);
+      const city = scope.querySelector('input[name="purchaser-city"]');
+      if (city) setVal(city, p.city);
+      const stateSel = scope.querySelector('select[name="purchaser-state"]');
+      if (stateSel && stateSel.options) {
+        const match = Array.from(stateSel.options).find(
+          (o) => o.text.trim() === p.state || o.value === p.state,
+        );
+        if (match) setVal(stateSel, match.value);
+      }
+      const zip = scope.querySelector('input[name="purchaser-postal-code"]');
+      if (zip) setVal(zip, p.postalCode);
+      return true;
+    }, person).catch(() => false)
+    : false;
+
   const scope = await page.locator('section.payment').count()
     ? page.locator('section.payment').first()
     : page;
-  const fillField = async (selector, roleName, value, required = false) => {
-    const bySelector = scope.locator(selector).first();
-    if (await bySelector.count()) {
-      await bySelector.fill(value);
-      return;
-    }
-    const byRole = scope.getByRole('textbox', { name: roleName }).first();
-    if (required || await byRole.count()) {
-      await byRole.fill(value);
-    }
-  };
 
-  await fillField('input[name="purchaser-first-name"]', 'First Name *', person.firstName, true);
-  await fillField('input[name="purchaser-last-name"]', 'Last Name *', person.lastName, true);
-  await fillField('input[name="purchaser-email"]', 'Email Address *', person.email, true);
-  await fillField('input[name="purchaser-phone"]', /^(Phone|Mobile) Number \*$/, person.phone, true);
+  if (!fastFilled) {
+    const fillField = async (selector, roleName, value, required = false) => {
+      const bySelector = scope.locator(selector).first();
+      if (await bySelector.count()) {
+        await bySelector.fill(value);
+        return;
+      }
+      const byRole = scope.getByRole('textbox', { name: roleName }).first();
+      if (required || await byRole.count()) {
+        await byRole.fill(value);
+      }
+    };
 
-  await fillField('input[name="purchaser-address"]', 'Street Address *', person.address, false);
-  await fillField('input[name="purchaser-city"]', 'City *', person.city, false);
+    await fillField('input[name="purchaser-first-name"]', 'First Name *', person.firstName, true);
+    await fillField('input[name="purchaser-last-name"]', 'Last Name *', person.lastName, true);
+    await fillField('input[name="purchaser-email"]', 'Email Address *', person.email, true);
+    await fillField('input[name="purchaser-phone"]', /^(Phone|Mobile) Number \*$/, person.phone, true);
 
-  const stateSelect = scope.locator('select[name="purchaser-state"]:visible').first();
-  if (await stateSelect.count()) {
-    await stateSelect.selectOption({ label: person.state }).catch(() => stateSelect.selectOption(person.state));
-  } else {
-    const stateField = scope.getByRole('combobox', { name: 'State *' }).first();
-    if (await stateField.count()) {
-      await stateField.selectOption({ label: person.state }).catch(() => stateField.selectOption(person.state));
+    await fillField('input[name="purchaser-address"]', 'Street Address *', person.address, false);
+    await fillField('input[name="purchaser-city"]', 'City *', person.city, false);
+
+    const stateSelect = scope.locator('select[name="purchaser-state"]:visible').first();
+    if (await stateSelect.count()) {
+      await stateSelect.selectOption({ label: person.state }).catch(() => stateSelect.selectOption(person.state));
+    } else {
+      const stateField = scope.getByRole('combobox', { name: 'State *' }).first();
+      if (await stateField.count()) {
+        await stateField.selectOption({ label: person.state }).catch(() => stateField.selectOption(person.state));
+      }
     }
+
+    await fillField('input[name="purchaser-postal-code"]', 'Postal Code *', person.postalCode, false);
   }
-
-  await fillField('input[name="purchaser-postal-code"]', 'Postal Code *', person.postalCode, false);
 
   // ClickBid runs async SendGrid email validation on #purchaser-email focusout,
   // temporarily disabling the input and clearing it if SendGrid rejects the address.
@@ -572,9 +767,22 @@ async function fillStripeCard(page, cardNumber = '4242424242424242', expiry = '1
   await stripeFrame.getByPlaceholder('MM / YY').fill(expiry);
   await stripeFrame.getByPlaceholder('CVC').fill(cvc);
   // Stripe can draw the ZIP field a moment after the others. A skipped ZIP leaves the card
-  // incomplete and Submit disabled, so give the field a couple of seconds to appear.
+  // incomplete and Submit disabled, so give the field a couple of seconds to appear — unless
+  // Submit is already enabled, which means Stripe already considers the card complete.
   const zipField = stripeFrame.getByPlaceholder('12345');
-  if (await zipField.waitFor({ state: 'visible', timeout: 2000 }).then(() => true, () => false)) {
+  const zipReady = zipField.waitFor({ state: 'visible', timeout: 2000 }).then(() => 'zip', () => 'none');
+  const submitReady = typeof page.waitForFunction === 'function'
+    ? page.waitForFunction(() => {
+      const btn = document.querySelector('button.submit-payment');
+      return Boolean(btn && !btn.disabled);
+    }, { timeout: 2000 }).then(() => 'submit', () => 'none')
+    : null;
+  const winner = submitReady ? await Promise.race([zipReady, submitReady]) : await zipReady;
+  if (submitReady) {
+    zipReady.catch(() => undefined);
+    submitReady.catch(() => undefined);
+  }
+  if (winner === 'zip') {
     await zipField.fill(zip);
   }
   await page.locator('button.submit-payment').waitFor({ state: 'visible', timeout: 10000 });
@@ -667,9 +875,8 @@ async function screenshotSettledRecaptchaGrid(page, challenge, { maxWaitMs = 600
 // Keeps what the solver was shown, next to the failure screenshots, so a failed solve can be read afterwards.
 function saveRecaptchaGrid(dir, name, image) {
   try {
-    const fs = require('fs');
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(require('path').join(dir, name), image);
+    fs.writeFileSync(path.join(dir, name), image);
   } catch (_) {
     // diagnostics only; never worth failing a solve over
   }
@@ -790,9 +997,8 @@ async function describeDisabledSubmit(page, logDir) {
     .catch((err) => [`could not be read (${String(err.message).split('\n')[0]})`]);
   let screenshot = 'not saved';
   try {
-    const fs = require('fs');
     fs.mkdirSync(logDir, { recursive: true });
-    const screenshotPath = require('path').join(logDir, `fallback-failure-${new Date().toISOString().replace(/[:.]/g, '-')}-submit-disabled.png`);
+    const screenshotPath = path.join(logDir, `fallback-failure-${new Date().toISOString().replace(/[:.]/g, '-')}-submit-disabled.png`);
     await page.screenshot({ path: screenshotPath, fullPage: true });
     screenshot = screenshotPath;
   } catch (_) {
@@ -817,7 +1023,7 @@ async function openConfirmationModal(page, logDir = LOG_DIR) {
   return opened(5000);
 }
 
-async function completeTicketCheckout(page, { interactiveRecaptcha = false, logDir = LOG_DIR } = {}) {
+async function completeTicketCheckout(page, { interactiveRecaptcha = false, hideUntilCaptcha = false, logDir = LOG_DIR } = {}) {
   if (!await openConfirmationModal(page, logDir)) {
     const checkoutIssue = await page.evaluate(() => {
       const invalidField = document.querySelector('[aria-invalid="true"], .is-invalid, .error, .invalid');
@@ -837,6 +1043,7 @@ async function completeTicketCheckout(page, { interactiveRecaptcha = false, logD
     throw new Error(checkoutIssue || 'Checkout confirmation modal did not open after submit.');
   }
   await page.locator('.confirm-checkout').click();
+  let revealedForCaptcha = false;
   if (interactiveRecaptcha) {
     process.stderr.write('[fallback] Waiting for checkout confirmation (if reCAPTCHA appears, check the box and click Submit to finish)…\n');
     if (await solveRecaptcha(page)) {
@@ -847,10 +1054,30 @@ async function completeTicketCheckout(page, { interactiveRecaptcha = false, logD
         throw new Error('Checkout confirmation modal did not reopen after reCAPTCHA.');
       }
       await page.locator('.confirm-checkout').click({ timeout: 5000 });
+    } else if (hideUntilCaptcha && typeof page.waitForSelector === 'function') {
+      // Keep the checkout window minimized unless a visible reCAPTCHA actually appears.
+      const captchaFrame = page.waitForSelector(
+        `${RECAPTCHA_ANCHOR_FRAME}, ${RECAPTCHA_CHALLENGE_FRAME}`,
+        { state: 'visible', timeout: 120000 },
+      ).then(() => 'captcha', () => 'none');
+      const confirmUrl = page.waitForURL(/confirmation/, { timeout: 120000 }).then(() => 'confirmed', () => 'timeout');
+      const first = await Promise.race([captchaFrame, confirmUrl]);
+      captchaFrame.catch(() => undefined);
+      confirmUrl.catch(() => undefined);
+      if (first === 'captcha') {
+        revealedForCaptcha = await setCheckoutWindowState(page, 'normal');
+        process.stderr.write('[fallback] reCAPTCHA appeared — showing browser window so you can complete it.\n');
+      }
     }
   }
-  await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
-  await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
+  try {
+    await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
+    await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
+  } finally {
+    if (revealedForCaptcha) {
+      await setCheckoutWindowState(page, 'hidden');
+    }
+  }
 }
 
 async function parseApiResponseBody(response) {
@@ -1067,9 +1294,18 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
         ? scopedGuestCards
         : checkoutPage.locator('.guest-card');
       const guestCards = await guestCardsLocator.count();
-      for (let index = 0; index < guestCards; index += 1) {
-        const guest = guestSeeds[index] || buildCheckoutPerson(((purchaseOrdinal * 37) + (Number(resolvedTarget.targetIndex) * 11)) + index);
-        await fillVisibleGuestCard(checkoutPage, guest, index < guestCards - 1, guestCardsLocator.nth(index));
+      const guestPeople = Array.from({ length: guestCards }, (_, index) => (
+        guestSeeds[index] || buildCheckoutPerson(((purchaseOrdinal * 37) + (Number(resolvedTarget.targetIndex) * 11)) + index)
+      ));
+      const fastDone = await fillGuestCardsFast(
+        checkoutPage,
+        navigatedGuestSection ? `section.${guestSectionKey}` : '',
+        guestPeople,
+      );
+      if (!fastDone) {
+        for (let index = 0; index < guestCards; index += 1) {
+          await fillVisibleGuestCard(checkoutPage, guestPeople[index], index < guestCards - 1, guestCardsLocator.nth(index));
+        }
       }
     }
 
@@ -1088,7 +1324,10 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
     await fillPurchaserDetails(checkoutPage, purchaser);
     await selectCreditCard(checkoutPage);
     await fillStripeCard(checkoutPage);
-    await completeTicketCheckout(checkoutPage, { interactiveRecaptcha: Boolean(options.requiresInteractiveRecaptcha) });
+    await completeTicketCheckout(checkoutPage, {
+      interactiveRecaptcha: Boolean(options.requiresInteractiveRecaptcha),
+      hideUntilCaptcha: Boolean(options.hideUntilCaptcha),
+    });
 
     return {
       purchaser,
@@ -1168,13 +1407,31 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
         : assignDonationFlags(supportedExecutionPlan, normalized.ticketPurchases?.donationPurchaseCount);
       const donatingCount = donationFlags.filter(Boolean).length;
       const checkoutPool = supportedExecutionPlan.length > 0
-        ? await createReusableCheckoutWorkerPool(options.browser || page, concurrency, { blockNonEssential: !options.requiresInteractiveRecaptcha })
+        ? await createReusableCheckoutWorkerPool(options.browser || page, concurrency, {
+          blockNonEssential: !options.requiresInteractiveRecaptcha,
+          hideUntilCaptcha: Boolean(options.hideUntilCaptcha),
+        })
         : null;
       process.stderr.write(`[fallback] Browser CC checkout plan: ${supportedExecutionPlan.length} purchase(s), concurrency=${concurrency}, donating=${donatingCount}\n`);
       const ticketStartedAt = Date.now();
+      const totalBrowserPurchases = supportedExecutionPlan.length;
+      let completedBrowserPurchases = 0;
+      const emitBrowserProgress = () => {
+        if (totalBrowserPurchases <= 0) return;
+        process.stderr.write(`[progress] ${JSON.stringify({
+          phase: 'activityBrowser',
+          done: completedBrowserPurchases,
+          total: totalBrowserPurchases,
+          ratio: Math.min(1, completedBrowserPurchases / totalBrowserPurchases),
+          label: `CC checkouts ${completedBrowserPurchases}/${totalBrowserPurchases}`,
+        })}\n`);
+      };
+      emitBrowserProgress();
       let purchaseResults = [];
+      const purchaseDurations = [];
       try {
         purchaseResults = await mapWithConcurrency(supportedExecutionPlan, concurrency, async (paymentMethod, idx) => {
+          const itemStartedAt = Date.now();
           const purchaseOrdinal = customOrdinals ? Number(customOrdinals[idx].purchaseIndex) : idx;
           const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal);
           const addDonation = donationFlags[idx] === true;
@@ -1192,6 +1449,9 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
                 ),
               },
             );
+            purchaseDurations.push((Date.now() - itemStartedAt) / 1000);
+            completedBrowserPurchases += 1;
+            emitBrowserProgress();
             return {
               applied: {
                 section: 'ticketPurchase',
@@ -1211,6 +1471,9 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
               } : null,
             };
           } catch (error) {
+            purchaseDurations.push((Date.now() - itemStartedAt) / 1000);
+            completedBrowserPurchases += 1;
+            emitBrowserProgress();
             return {
               warning: {
                 section: 'ticketPurchase',
@@ -1236,7 +1499,10 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
         if (result.warning) warnings.push(result.warning);
         if (result.skipped) skipped.push(result.skipped);
       });
-      process.stderr.write(`[fallback] Ticket purchase activity completed in ${elapsedSeconds(ticketStartedAt)}s\n`);
+      const statsText = purchaseDurations.length
+        ? ` (per-checkout min=${Math.min(...purchaseDurations).toFixed(1)}s avg=${(purchaseDurations.reduce((a, b) => a + b, 0) / purchaseDurations.length).toFixed(1)}s max=${Math.max(...purchaseDurations).toFixed(1)}s)`
+        : '';
+      process.stderr.write(`[fallback] Ticket purchase activity completed in ${elapsedSeconds(ticketStartedAt)}s${statsText}\n`);
     }
   } else {
     skipped.push({ section: 'ticketPurchase', reason: 'disabled' });
@@ -1367,7 +1633,7 @@ async function createEventViaAdmin(payload) {
       eventId,
       eventSlug,
       eventName: payload.event.name,
-      adminUrl: `${payload.baseUrl}/events/${eventSlug}`,
+      adminUrl: adminEventUrl(payload.baseUrl, eventSlug),
       publicUrl: ticketPagePublicUrl(payload.baseUrl, eventSlug),
     };
   } catch (err) {
@@ -1390,14 +1656,21 @@ async function createEventViaAdmin(payload) {
 // The test environments' create-payment guard shows a reCAPTCHA to Playwright's bundled
 // Chromium, which tells the page it is automated. Installed Chrome with that flag off was
 // not challenged (cbodev2, 2026-12-05), so captcha runs use it when it will start.
-async function launchCheckoutBrowser(browserType, { headed = false, captchaRun = false } = {}) {
+async function launchCheckoutBrowser(browserType, { headed = false, captchaRun = false, hideUntilCaptcha = false } = {}) {
   const bundled = { headless: !headed, args: ['--ignore-certificate-errors'] };
   if (captchaRun && browserType.name() === 'chromium') {
     try {
       return await browserType.launch({
         ...bundled,
         channel: 'chrome',
-        args: [...bundled.args, '--disable-blink-features=AutomationControlled'],
+        args: [
+          ...bundled.args,
+          '--disable-blink-features=AutomationControlled',
+          // Keep off-screen checkout windows rendering at full speed without throttling.
+          '--disable-backgrounding-occluded-windows',
+          '--disable-renderer-backgrounding',
+          ...(hideUntilCaptcha ? ['--window-position=-32000,-32000'] : []),
+        ],
         ignoreDefaultArgs: ['--enable-automation'],
       });
     } catch (err) {
@@ -1415,13 +1688,19 @@ async function applyStandalonePostCreateActivity(payload) {
   }
 
   const headed = payload.headed === true || (payload.headed !== false && HEADED);
+  const hideUntilCaptcha = Boolean(
+    headed
+    && payload.requiresInteractiveRecaptcha
+    && !isTruthyEnv(process.env.MKEVENT_SHOW_CHECKOUT_BROWSERS),
+  );
   const browser = await launchCheckoutBrowser(browserType, {
     headed,
     captchaRun: Boolean(payload.requiresInteractiveRecaptcha),
+    hideUntilCaptcha,
   });
 
   try {
-    process.stderr.write(`[fallback] Running browser CC ticket checkout: ${payload.publicTicketUrl || payload.eventSlug}\n`);
+    process.stderr.write(`[fallback] Running browser CC ticket checkout: ${payload.publicTicketUrl || payload.eventSlug}${hideUntilCaptcha ? ' (hidden unless reCAPTCHA appears)' : ''}\n`);
     const result = await applyPostCreateActivity(
       null,
       payload.baseUrl,
@@ -1432,6 +1711,7 @@ async function applyStandalonePostCreateActivity(payload) {
         browser,
         publicTicketUrl: payload.publicTicketUrl || '',
         requiresInteractiveRecaptcha: Boolean(payload.requiresInteractiveRecaptcha),
+        hideUntilCaptcha,
         purchaseOrdinals: payload.purchaseOrdinals || null,
       },
     );
@@ -1529,4 +1809,5 @@ module.exports = {
   launchCheckoutBrowser,
   completeTicketCheckout,
   fillStripeCard,
+  setCheckoutWindowState,
 };

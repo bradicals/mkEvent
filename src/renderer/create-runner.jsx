@@ -5,19 +5,31 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import CreationEngine from '../shared/creation-engine.js';
 import EventModel from '../shared/event-model.js';
 import DebugReport from '../shared/debug-report.js';
-import { version as APP_VERSION } from '../../package.json';
 
-export function RunModal({ config, recipe, onClose }) {
+function formatElapsed(seconds) {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }) {
   const [lines, setLines] = useState([]);
   const [progress, setProgress] = useState(0);
+  const [phaseLabel, setPhaseLabel] = useState('Starting…');
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [status, setStatus] = useState('running');
+  const [cancelling, setCancelling] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [copyState, setCopyState] = useState('idle');
+  const [copiedField, setCopiedField] = useState('');
   const [reportState, setReportState] = useState('idle');
   const bodyRef = useRef(null);
   const hasStartedRef = useRef(false);
   const activeRef = useRef(true);
+  const abortControllerRef = useRef(null);
+  const onCreatedRef = useRef(onCreated);
+  onCreatedRef.current = onCreated;
 
   const appendLine = useCallback((entry) => {
     setLines(prev => [
@@ -33,24 +45,33 @@ export function RunModal({ config, recipe, onClose }) {
     if (hasStartedRef.current) return undefined;
     hasStartedRef.current = true;
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const run = async () => {
       setStatus('running');
+      setCancelling(false);
       setProgress(0);
+      setPhaseLabel('Starting…');
+      setElapsedSec(0);
       setResult(null);
       setError('');
       setCopyState('idle');
+      setCopiedField('');
       setReportState('idle');
       setLines([]);
 
       try {
         const created = await CreationEngine.createEvent(config, recipe, {
+          signal: controller.signal,
           onLog(entry) {
             if (!activeRef.current) return;
             appendLine(entry);
           },
-          onProgress(percent) {
+          onProgress(percent, phase) {
             if (!activeRef.current) return;
             setProgress(percent);
+            if (phase) setPhaseLabel(phase);
           },
         });
 
@@ -59,12 +80,38 @@ export function RunModal({ config, recipe, onClose }) {
         setError('');
         setStatus('success');
         setProgress(100);
+        setPhaseLabel('Event ready');
+        onCreatedRef.current?.({
+          env: recipe.environment.id,
+          eventName: recipe.event.name || 'Untitled event',
+          slug: recipe.event.slug,
+          eventId: created?.eventId || '',
+          adminUrl: created?.adminUrl || '',
+          publicUrl: created?.publicUrl || '',
+          bidderCount: recipe.bidders.count,
+          itemCount: recipe.items.count,
+        });
       } catch (runError) {
         if (!activeRef.current) return;
+        const wasCancelled = Boolean(
+          controller.signal.aborted
+          || runError?.cancelled
+          || runError?.name === 'AbortError'
+          || runError?.code === 'run_cancelled',
+        );
+        if (wasCancelled) {
+          appendLine({ kind: 'warn', tag: 'cancelled', msg: 'Run cancelled by user.' });
+          setError('Run cancelled by user.');
+          setStatus('cancelled');
+          setCancelling(false);
+          setPhaseLabel('Cancelled');
+          return;
+        }
         const message = runError?.message || 'Unknown creation error';
         appendLine({ kind: 'error', tag: 'fatal', msg: message });
         setError(message);
         setStatus('error');
+        setPhaseLabel('Creation failed');
       }
     };
 
@@ -73,27 +120,75 @@ export function RunModal({ config, recipe, onClose }) {
   }, [appendLine, config, recipe]);
 
   useEffect(() => {
+    if (status !== 'running') return undefined;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [status]);
+
+  useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
   }, [lines, result, error]);
 
   const isRunning = status === 'running';
   const isSuccess = status === 'success';
+  const isCancelled = status === 'cancelled';
   const isError = status === 'error';
+
+  useEffect(() => {
+    if (isRunning) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isRunning, onClose]);
+
   const isKeywordConflict = isError && /keyword .* already in use/i.test(error);
   const title = isSuccess
     ? 'Event created'
-    : isKeywordConflict
-      ? 'Event keyword already in use'
-      : isError
-        ? 'Event creation failed'
-        : 'Creating event…';
+    : isCancelled
+      ? 'Event creation cancelled'
+      : isKeywordConflict
+        ? 'Event keyword already in use'
+        : isError
+          ? 'Event creation failed'
+          : 'Creating event…';
   const verificationError = result?.verification?.error || '';
 
   const footerText = isSuccess
     ? `${result?.eventId || 'event created'} · ${result?.publicUrl || recipe.environment.baseUrl}`
-    : isError
-      ? `Failed in ${recipe.environment.id}: ${error}`
-      : `Working… ${progress}%`;
+    : isCancelled
+      ? `Cancelled in ${recipe.environment.id}`
+      : isError
+        ? `Failed in ${recipe.environment.id}: ${error}`
+        : `${phaseLabel} (${progress}%)`;
+
+  const handleCancelRun = () => {
+    if (!isRunning || cancelling) return;
+    setCancelling(true);
+    setPhaseLabel('Cancelling…');
+    appendLine({ kind: 'warn', tag: 'cancel', msg: 'Cancelling in-flight requests and background browser…' });
+    abortControllerRef.current?.abort();
+  };
+
+  const handleClose = () => {
+    if (isRunning && !window.confirm('Event creation is still in progress. Close this modal anyway? (Use "Cancel run" to stop it completely.)')) {
+      return;
+    }
+    onClose();
+  };
+
+  const copyFieldValue = async (key, text) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(String(text));
+      setCopiedField(key);
+      window.setTimeout(() => setCopiedField((curr) => (curr === key ? '' : curr)), 1600);
+    } catch (_) { /* ignore */ }
+  };
 
   const copyPayload = useMemo(() => {
     const verificationSummary = verificationError
@@ -139,7 +234,7 @@ export function RunModal({ config, recipe, onClose }) {
     }
 
     const report = DebugReport.buildDebugReport({
-      appVersion: APP_VERSION,
+      appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '',
       generatedAt: new Date().toISOString(),
       recipe,
       result,
@@ -158,47 +253,83 @@ export function RunModal({ config, recipe, onClose }) {
     }
   };
 
-  const renderIcon = (kind) => {
+  const lastRunIndex = useMemo(() => {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].kind === 'run') return i;
+    }
+    return -1;
+  }, [lines]);
+
+  const renderIcon = (kind, index) => {
     if (kind === 'ok') return <i className="fa-solid fa-check"></i>;
-    if (kind === 'run') return <i className="fa-solid fa-circle-notch fa-spin"></i>;
-    if (kind === 'error') return <i className="fa-solid fa-triangle-exclamation"></i>;
+    if (kind === 'run') {
+      return isRunning && index === lastRunIndex
+        ? <i className="fa-solid fa-circle-notch fa-spin"></i>
+        : <i className="fa-solid fa-circle-dot"></i>;
+    }
+    if (kind === 'warn') return <i className="fa-solid fa-triangle-exclamation"></i>;
+    if (kind === 'error') return <i className="fa-solid fa-circle-exclamation"></i>;
     return <i className="fa-solid fa-circle-info"></i>;
   };
+
+  const statusIcon = isSuccess
+    ? <i className="fa-solid fa-circle-check run-head-ico is-ok"></i>
+    : isCancelled
+      ? <i className="fa-solid fa-ban run-head-ico is-warn"></i>
+      : isError
+        ? <i className="fa-solid fa-circle-exclamation run-head-ico is-error"></i>
+        : <i className="fa-solid fa-circle-notch fa-spin run-head-ico is-run"></i>;
 
   return (
     <div className="run-overlay">
       <div className="run-modal" role="dialog" aria-label="Creating event">
         <div className="run-head">
-          <div className="traffic"><span></span><span></span><span></span></div>
+          {statusIcon}
           <div className="title">{title}</div>
-          <div className="sub">{recipe.environment.id} · API-first</div>
+          <div className="sub">{recipe.environment.id} · org {recipe.environment.organizationId} · {formatElapsed(elapsedSec)}</div>
         </div>
-        <div className="run-progress"><div className="bar" style={{ width: `${progress}%` }}></div></div>
+        <div className="run-progress-wrap">
+          <div className="run-progress-meta">
+            <span className="run-progress-phase">{phaseLabel}</span>
+            <span className="run-progress-pct">{progress}%</span>
+          </div>
+          <div
+            className={`run-progress ${isRunning ? 'is-running' : ''} ${isError ? 'is-error' : ''} ${isCancelled ? 'is-cancelled' : ''} ${isSuccess ? 'is-success' : ''}`}
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress}
+          >
+            <div className="bar" style={{ width: `${progress}%` }}></div>
+          </div>
+        </div>
         <div className="run-body" ref={bodyRef}>
           {lines.map((l, i) => (
             <div key={`${l.ts}-${l.tag}-${i}`} className={`run-line ${l.kind}`}>
               <span className="ts">{l.ts}</span>
-              <span className="ico">{renderIcon(l.kind)}</span>
+              <span className="ico">{renderIcon(l.kind, i)}</span>
               <span className="msg"><span className="tag">{l.tag}</span>{l.msg}</span>
             </div>
           ))}
 
-          {(isSuccess || isError) && (
-            <div className={`run-result ${isError ? 'is-error' : ''}`}>
+          {(isSuccess || isError || isCancelled) && (
+            <div className={`run-result ${isError ? 'is-error' : ''} ${isCancelled ? 'is-cancelled' : ''}`}>
               <div className="run-result-head">
-                <div className="run-result-title">{isError ? 'Run outcome' : 'Created event summary'}</div>
+                <div className="run-result-title">{isSuccess ? 'Created event summary' : 'Run outcome'}</div>
                 <div className="run-result-sub">
-                  {isKeywordConflict
-                    ? `The keyword "${recipe.event.slug}" is already taken in this ClickBid environment. Close this modal, change the Event keyword in Event Details, and run Create again.`
-                    : isError
-                      ? 'The modal stayed open so QA can review the failure.'
-                      : 'Use these exact values for QA verification and handoff.'}
+                  {isCancelled
+                    ? 'Creation was stopped. Any partially created event resources remain in ClickBid.'
+                    : isKeywordConflict
+                      ? `The keyword "${recipe.event.slug}" is already taken in this ClickBid environment. Close this modal, change the Event keyword in Event Details, and run Create again.`
+                      : isError
+                        ? 'The modal stayed open so QA can review the failure.'
+                        : 'Use these exact values for QA verification and handoff.'}
                 </div>
               </div>
               <div className="run-result-grid">
                 <div className="run-result-card">
                   <label>Status</label>
-                  <div>{isError ? 'Failed' : verificationError ? 'Created with verification warning' : 'Created and verified'}</div>
+                  <div>{isCancelled ? 'Cancelled' : isError ? 'Failed' : verificationError ? 'Created with verification warning' : 'Created and verified'}</div>
                 </div>
                 <div className="run-result-card">
                   <label>Environment</label>
@@ -209,15 +340,49 @@ export function RunModal({ config, recipe, onClose }) {
                   <div>{recipe.event.slug}</div>
                 </div>
                 <div className="run-result-card">
-                  <label>Event ID</label>
+                  <div className="run-card-head">
+                    <label>Event ID</label>
+                    {result?.eventId && (
+                      <button type="button" className="run-copy-chip" onClick={() => copyFieldValue('id', result.eventId)} title="Copy Event ID">
+                        <i className={`fa-solid ${copiedField === 'id' ? 'fa-check' : 'fa-copy'}`}></i>
+                        {copiedField === 'id' ? 'Copied' : 'Copy'}
+                      </button>
+                    )}
+                  </div>
                   <div>{result?.eventId || 'Unavailable'}</div>
                 </div>
                 <div className="run-result-card run-result-card-wide">
-                  <label>Admin URL</label>
+                  <div className="run-card-head">
+                    <label>Admin URL</label>
+                    {result?.adminUrl && (
+                      <div className="run-card-actions">
+                        <a className="run-copy-chip" href={result.adminUrl} target="_blank" rel="noreferrer" title="Open Admin URL">
+                          <i className="fa-solid fa-arrow-up-right-from-square"></i> Open
+                        </a>
+                        <button type="button" className="run-copy-chip" onClick={() => copyFieldValue('admin', result.adminUrl)} title="Copy Admin URL">
+                          <i className={`fa-solid ${copiedField === 'admin' ? 'fa-check' : 'fa-copy'}`}></i>
+                          {copiedField === 'admin' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <div>{result?.adminUrl || 'Unavailable'}</div>
                 </div>
                 <div className="run-result-card run-result-card-wide">
-                  <label>Public URL</label>
+                  <div className="run-card-head">
+                    <label>Public URL</label>
+                    {result?.publicUrl && (
+                      <div className="run-card-actions">
+                        <a className="run-copy-chip" href={result.publicUrl} target="_blank" rel="noreferrer" title="Open Public URL">
+                          <i className="fa-solid fa-arrow-up-right-from-square"></i> Open
+                        </a>
+                        <button type="button" className="run-copy-chip" onClick={() => copyFieldValue('public', result.publicUrl)} title="Copy Public URL">
+                          <i className={`fa-solid ${copiedField === 'public' ? 'fa-check' : 'fa-copy'}`}></i>
+                          {copiedField === 'public' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <div>{result?.publicUrl || 'Unavailable'}</div>
                 </div>
                 <div className="run-result-card">
@@ -230,7 +395,7 @@ export function RunModal({ config, recipe, onClose }) {
                 </div>
                 <div className="run-result-card run-result-card-wide">
                   <label>Verification</label>
-                  <div>{isError ? error : verificationError || 'Counts verified by the creation engine.'}</div>
+                  <div>{isCancelled ? 'Stopped before completion.' : isError ? error : verificationError || 'Counts verified by the creation engine.'}</div>
                 </div>
               </div>
             </div>
@@ -240,7 +405,10 @@ export function RunModal({ config, recipe, onClose }) {
           <div className="left">{footerText}</div>
           {isRunning ? (
             <>
-              <button className="btn btn-outline" onClick={onClose}>Close</button>
+              <button className="btn btn-danger-outline" onClick={handleCancelRun} disabled={cancelling} title="Abort in-flight requests and stop background browser checkout">
+                <i className={`fa-solid ${cancelling ? 'fa-spinner fa-spin' : 'fa-stop'}`}></i> {cancelling ? 'Cancelling…' : 'Cancel run'}
+              </button>
+              <button className="btn btn-outline" onClick={handleClose}>Hide</button>
               <button className="btn btn-outline" onClick={copyDebugReport} title="Copy a full debug report (UI log + proxy log) to send for troubleshooting">
                 <i className="fa-solid fa-bug"></i> {reportState === 'copied' ? 'Copied' : 'Copy debug report'}
               </button>
@@ -251,6 +419,11 @@ export function RunModal({ config, recipe, onClose }) {
               <button className="btn btn-outline" onClick={copyDebugReport} title="Copy a full debug report (UI log + proxy log) to send for troubleshooting">
                 <i className="fa-solid fa-bug"></i> {reportState === 'copied' ? 'Copied' : 'Copy debug report'}
               </button>
+              {isSuccess && onCreateAnother && (
+                <button className="btn btn-lime" onClick={onCreateAnother} title="Close and roll a fresh random event name and keyword">
+                  <i className="fa-solid fa-dice"></i> Create another
+                </button>
+              )}
               <button className="btn btn-primary" onClick={copySummary} disabled={!isSuccess} title={isSuccess ? 'Copy created event summary' : 'Copy is only available after a successful create'}>
                 <i className="fa-regular fa-copy"></i> {copyState === 'copied' ? 'Copied' : 'Copy summary'}
               </button>

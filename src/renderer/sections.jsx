@@ -53,7 +53,7 @@ export function EnvironmentBody({ data, set, onSwitchEnv }) {
       </div>
       <div className="field span-full">
         <div className={`callout ${isSafe ? '' : 'warn'}`}>
-          <i className={`fa-solid ${isSafe ? 'fa-shield-check' : 'fa-triangle-exclamation'}`}></i>
+          <i className={`fa-solid ${isSafe ? 'fa-shield-halved' : 'fa-triangle-exclamation'}`}></i>
           <div>
             <strong>{isSafe ? 'QA-safe default' : 'Use caution'}</strong> — mkEvent creates fresh test data in the selected environment. Landing page and bidder-facing pages use ClickBid defaults unless a specific API-supported setting is added later.
           </div>
@@ -63,7 +63,7 @@ export function EnvironmentBody({ data, set, onSwitchEnv }) {
   );
 }
 
-export function BasicsBody({ data, set, slugCheck, onCheckSlug }) {
+export function BasicsBody({ data, baseUrl, set, slugCheck, onCheckSlug }) {
   const slugAuto = useRef(true);
   const today = MODEL.todayDateOnly();
   const startMin = today;
@@ -72,13 +72,30 @@ export function BasicsBody({ data, set, slugCheck, onCheckSlug }) {
   const onCallMax = data.endDate && data.endDate >= endMin ? data.endDate : undefined;
   const slugErrors = MODEL.validateSlug(data.slug);
   const slugStatus = slugCheck?.slug === data.slug ? slugCheck : { state: 'idle', slug: data.slug, message: '' };
-  const slugStatusColor = slugStatus.state === 'ok'
-    ? '#166534'
+  const slugStateClass = slugStatus.state === 'ok'
+    ? 'is-ok'
     : slugStatus.state === 'checking'
-      ? '#1d4ed8'
-      : ['taken', 'invalid', 'error'].includes(slugStatus.state)
-        ? '#b91c1c'
-        : '#475569';
+      ? 'is-checking'
+      : slugStatus.state === 'info'
+        ? 'is-info'
+        : ['taken', 'invalid', 'error'].includes(slugStatus.state)
+          ? 'is-error'
+          : '';
+  const slugStatusIcon = slugStatus.state === 'ok'
+    ? 'fa-circle-check'
+    : slugStatus.state === 'checking'
+      ? 'fa-spinner fa-spin'
+      : slugStatus.state === 'info'
+        ? 'fa-circle-info'
+        : slugStatus.state === 'error'
+          ? 'fa-triangle-exclamation'
+          : 'fa-circle-xmark';
+  const showSlugBadge = slugStatus.state !== 'idle' && Boolean(slugStatus.message);
+  let hostPrefix = 'cbo.bid/';
+  try {
+    const parsedHost = new URL(String(baseUrl || '')).hostname;
+    if (parsedHost) hostPrefix = `${parsedHost}/`;
+  } catch (_) { /* keep default */ }
   return (
     <div className="form-grid">
       <div className="field span-2">
@@ -88,7 +105,7 @@ export function BasicsBody({ data, set, slugCheck, onCheckSlug }) {
             const v = e.target.value;
             set({ name: v, ...(slugAuto.current ? { slug: MODEL.slugifyForClickBid(v) } : {}) });
           }} placeholder="QA Silent Auction Bug Repro" />
-          <button type="button" className="suffix-btn" title="Random event name" onClick={() => {
+          <button type="button" className="suffix-btn" title="Random event name" aria-label="Random event name" onClick={() => {
             const v = MODEL.randomEventName();
             set({ name: v, slug: MODEL.slugifyForClickBid(v) });
           }}><i className="fa-solid fa-dice"></i></button>
@@ -96,9 +113,32 @@ export function BasicsBody({ data, set, slugCheck, onCheckSlug }) {
         <div className="help">Use a bug/ticket-specific name so the event is easy to find later.</div>
       </div>
       <div className="field">
-        <label>Event keyword <span className="req">*</span></label>
-        <div className="with-prefix">
-          <span className="prefix">cbo.io/</span>
+        <div className="field-label-row">
+          <label>Event keyword <span className="req">*</span></label>
+          {showSlugBadge ? (
+            <span
+              key={`${slugStatus.state}:${slugStatus.slug}`}
+              className={`slug-status-badge ${slugStateClass}`}
+              role="status"
+              aria-live="polite"
+              title={slugStatus.message}
+            >
+              <i className={`fa-solid ${slugStatusIcon}`}></i>
+              <span>{slugStatus.message}</span>
+            </span>
+          ) : slugErrors.length > 0 ? (
+            <span
+              className="slug-status-badge is-error"
+              role="alert"
+              title={slugErrors.join(' ')}
+            >
+              <i className="fa-solid fa-circle-xmark"></i>
+              <span>{slugErrors.join(' ')}</span>
+            </span>
+          ) : null}
+        </div>
+        <div className={`with-prefix ${slugStateClass}`}>
+          <span className="prefix">{hostPrefix}</span>
           <input
             type="text"
             value={data.slug}
@@ -106,15 +146,24 @@ export function BasicsBody({ data, set, slugCheck, onCheckSlug }) {
             onBlur={() => onCheckSlug?.(data.slug)}
             placeholder="qa-silent-auction-bug"
           />
+          {slugStatus.state !== 'idle' && (
+            <span className={`with-prefix-status ${slugStateClass}`} aria-hidden="true">
+              <i className={`fa-solid ${slugStatusIcon}`}></i>
+            </span>
+          )}
         </div>
         <div className="help" style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
           <span>3–50 chars, at least one letter, lowercase letters/numbers only. Used as the event URL keyword.</span>
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => onCheckSlug?.(data.slug)}>
-            <i className="fa-solid fa-magnifying-glass"></i> Check keyword
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={slugStatus.state === 'checking'}
+            onClick={() => onCheckSlug?.(data.slug)}
+          >
+            <i className={`fa-solid ${slugStatus.state === 'checking' ? 'fa-spinner fa-spin' : 'fa-magnifying-glass'}`}></i>
+            {slugStatus.state === 'checking' ? 'Checking…' : 'Check keyword'}
           </button>
         </div>
-        {slugErrors.length > 0 && <div className="help" style={{ color: '#b91c1c' }}>{slugErrors.join(' ')}</div>}
-        {slugStatus.state !== 'idle' && slugStatus.message && <div className="help" style={{ color: slugStatusColor }}>{slugStatus.message}</div>}
       </div>
       <div className="field">
         <label>Time zone <span className="req">*</span></label>
@@ -226,16 +275,16 @@ export function BiddersBody({ data, set }) {
           </div>
           <div className="field">
             <label>Accept texts</label>
-            <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+            <div className="toggle-row compact">
               <div className="sub">Default: off for generated QA bidders.</div>
               <Switch on={bulk.acceptTexts} onClick={() => setBulk({ acceptTexts: !bulk.acceptTexts })} />
             </div>
           </div>
           <div className="field span-full">
-            <div className="toggle-row" style={{ padding: '10px 14px', borderRadius: 8, background: bulk.useFaker ? '#f0fdf4' : 'transparent', border: bulk.useFaker ? '1px solid #bbf7d0' : '1px solid transparent' }}>
+            <div className={`toggle-row faker-toggle ${bulk.useFaker ? 'is-enabled' : ''}`}>
               <div>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
-                  <i className="fa-solid fa-wand-magic-sparkles" style={{ color: bulk.useFaker ? '#16a34a' : '#94a3b8', marginRight: 6 }}></i>
+                <div className="toggle-title">
+                  <i className="fa-solid fa-wand-magic-sparkles"></i>
                   Realistic data (faker)
                 </div>
                 <div className="sub">Generate realistic names, emails, phones, and addresses instead of QA prefixes. Email domain still applies.</div>
@@ -264,7 +313,7 @@ export function BiddersBody({ data, set }) {
           </div>
           <div className="field" style={{ opacity: bulk.useFaker ? 0.35 : 1, pointerEvents: bulk.useFaker ? 'none' : 'auto' }}>
             <label>Add phones</label>
-            <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+            <div className="toggle-row compact">
               <div className="sub">Adds deterministic 555 test numbers.</div>
               <Switch on={bulk.addPhones} onClick={() => setBulk({ addPhones: !bulk.addPhones })} />
             </div>
@@ -318,7 +367,7 @@ export function BiddersBody({ data, set }) {
                     </div>
                     <div className="field">
                       <label>Accept texts</label>
-                      <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+                      <div className="toggle-row compact">
                         <div className="sub">Per-bidder override.</div>
                         <Switch on={Boolean(record.accept_texts)} onClick={() => updateExactRecord(index, { accept_texts: !record.accept_texts })} />
                       </div>
@@ -412,10 +461,10 @@ export function ItemsBody({ data, set }) {
             <input type="number" min="1" value={bulk.statusId} onChange={e => setBulk({ statusId: +e.target.value })} />
           </div>
           <div className="field span-full">
-            <div className="toggle-row" style={{ padding: '10px 14px', borderRadius: 8, background: bulk.useFaker ? '#f0fdf4' : 'transparent', border: bulk.useFaker ? '1px solid #bbf7d0' : '1px solid transparent' }}>
+            <div className={`toggle-row faker-toggle ${bulk.useFaker ? 'is-enabled' : ''}`}>
               <div>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
-                  <i className="fa-solid fa-wand-magic-sparkles" style={{ color: bulk.useFaker ? '#16a34a' : '#94a3b8', marginRight: 6 }}></i>
+                <div className="toggle-title">
+                  <i className="fa-solid fa-wand-magic-sparkles"></i>
                   Realistic data (faker)
                 </div>
                 <div className="sub">Generate realistic item names and varied pricing by type instead of QA prefixes. Silent items get experience packages, live items get premium/luxury items, donations get fund names.</div>
@@ -556,7 +605,7 @@ export function AuctionSettingsBody({ data, bidders, set }) {
               <i className="fa-solid fa-sliders" style={{ color: settings.enabled ? 'var(--accent-cyan)' : 'var(--muted2)', marginRight: 6 }}></i>
               Apply post-create auction settings
             </div>
-            <div className="sub">Uses the logged-in admin browser fallback session after the event is created. Turn this off to leave ClickBid defaults unchanged.</div>
+            <div className="sub">Applies your selected auction and payment settings right after the event is created. Turn this off to leave ClickBid defaults unchanged.</div>
           </div>
           <Switch on={settings.enabled} onClick={() => setBool('enabled')} />
         </div>
@@ -570,7 +619,7 @@ export function AuctionSettingsBody({ data, bidders, set }) {
           </div>
         </div>
         <div className="field span-full">
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div>
               <strong>Use Existing Merchant Account</strong>
               <div className="sub">Click Merchant Registration and choose “Yes, Use Same Accounts” when available.</div>
@@ -633,7 +682,7 @@ export function AuctionSettingsBody({ data, bidders, set }) {
         <div className="field span-full">
           <div className="callout">
             <i className="fa-solid fa-gavel"></i>
-            <div><strong>General Event Details</strong> — Max Bidding maps to <code>#onchange-max_bidding</code>.</div>
+            <div><strong>General Event Details</strong> — Bidding behavior for this event.</div>
           </div>
         </div>
         <div className="field">
@@ -666,7 +715,7 @@ export function AuctionSettingsBody({ data, bidders, set }) {
         </div>
         <div className="field">
           <label>Mobile Check-In</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Reset to org/default value</div>
             <Switch on={settings.resetMobileCheckin} onClick={() => setBool('resetMobileCheckin')} />
           </div>
@@ -708,7 +757,7 @@ export function AuctionSettingsBody({ data, bidders, set }) {
           <div className="help">{settings.syncStartingBidderNumber ? `Copied from Bidders start number (${bidderStart}).` : 'Custom value.'}</div>
         </div>
         <div className="field span-full">
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div>
               <strong>Copy starting bidder number from Bidders section</strong>
               <div className="sub">Keeps Auction Settings aligned with generated bidder numbers.</div>
@@ -927,8 +976,8 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
             <div className="field span-2"><label>Question</label><input type="text" value={question.question || ''} onChange={e => updateRecordQuestion(key, recordIndex, questionIndex, { question: e.target.value })} /></div>
             <div className="field"><label>Type</label><select value={question.type || 'text'} onChange={e => updateRecordQuestion(key, recordIndex, questionIndex, { type: e.target.value })}><option value="text">Text</option><option value="dropdown">Dropdown</option></select></div>
             {key !== 'underwriting' && <div className="field"><label>Show on</label><select value={question.showOn || 'ticket'} onChange={e => updateRecordQuestion(key, recordIndex, questionIndex, { showOn: e.target.value })}><option value="ticket">Ticket</option><option value="guest">Guest record</option></select><div className="help">Match ClickBid ticket-page settings.</div></div>}
-            <div className="field"><label>Required</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Require answer</div><Switch on={Boolean(question.required)} onClick={() => updateRecordQuestion(key, recordIndex, questionIndex, { required: !question.required })} /></div></div>
-            <div className="field"><label>Active</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show this question</div><Switch on={question.isActive !== false} onClick={() => updateRecordQuestion(key, recordIndex, questionIndex, { isActive: question.isActive === false })} /></div></div>
+            <div className="field"><label>Required</label><div className="toggle-row compact"><div className="sub">Require answer</div><Switch on={Boolean(question.required)} onClick={() => updateRecordQuestion(key, recordIndex, questionIndex, { required: !question.required })} /></div></div>
+            <div className="field"><label>Active</label><div className="toggle-row compact"><div className="sub">Show this question</div><Switch on={question.isActive !== false} onClick={() => updateRecordQuestion(key, recordIndex, questionIndex, { isActive: question.isActive === false })} /></div></div>
             <div className="field span-full"><label>Dropdown answers</label><input type="text" value={getQuestionAnswersInputValue(key, recordIndex, questionIndex, question)} onChange={e => setQuestionAnswersDraft(key, recordIndex, questionIndex, e.target.value)} onBlur={() => commitQuestionAnswersDraft(key, recordIndex, questionIndex)} placeholder="Chicken, Vegetarian, No meal needed" /><div className="help">Use commas to add multiple dropdown answers. Saved on blur. Ignored for text questions.</div></div>
           </div>
         </div>
@@ -945,7 +994,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <i className="fa-solid fa-ticket" style={{ color: ticketPages.enabled ? 'var(--accent-cyan)' : 'var(--muted2)', marginRight: 6 }}></i>
               Configure ticket pages after event creation
             </div>
-            <div className="sub">Quick event setup only. Runtime application will use the admin/browser fallback session in the next phase.</div>
+            <div className="sub">Creates and configures your ticket forms, pricing, selections, and questions automatically after the event is created.</div>
           </div>
           <Switch on={ticketPages.enabled} onClick={() => setPreset(ticketPages.enabled ? 'off' : (ticketPages.preset === 'off' ? 'basic' : ticketPages.preset))} />
         </div>
@@ -982,7 +1031,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
           <input type="text" value={page.displayName} onChange={e => commitPage({ displayName: e.target.value })} />
         </div>
         <div className="field span-full">
-          <div className="form-grid cols-2">
+          <div className="form-grid">
             {renderItemAttachmentPicker({
               label: 'Quantity items',
               icon: 'fa-boxes-stacked',
@@ -1007,7 +1056,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
         <div className="field span-full">
           <div className="callout">
             <i className="fa-solid fa-credit-card"></i>
-            <div><strong>Ticket page settings</strong> — stored now; browser fallback application comes next.</div>
+            <div><strong>Ticket page settings</strong> — Payment methods and guest options enabled on each created ticket page.</div>
           </div>
         </div>
         {[
@@ -1020,7 +1069,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
         ].map(([key, label]) => (
           <div className="field" key={key}>
             <label>{label}</label>
-            <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+            <div className="toggle-row compact">
               <div className="sub">{page.settings[key] ? 'Enabled' : 'Disabled'}</div>
               <Switch on={Boolean(page.settings[key])} onClick={() => commitSettings({ [key]: !page.settings[key] })} />
             </div>
@@ -1029,7 +1078,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
 
         <div className="field span-full">
           <div className="section-pane-actions">
-            <div className="help"><strong>Individual tickets</strong> — maps to /ajax/post_individual_ticket.php later.</div>
+            <div className="help"><strong>Individual tickets</strong> — ticket options available on this page.</div>
             <button type="button" className="btn btn-outline btn-sm" onClick={() => addRecord('individualTickets', { ...ticketDefaults, name: `General Admission ${page.individualTickets.length + 1}` })}><i className="fa-solid fa-plus"></i> Add ticket</button>
           </div>
         </div>
@@ -1045,7 +1094,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <div className="field"><label>FMV</label><input type="number" min="0" value={record.fairMarketValue ?? 0} onChange={e => updateRecord('individualTickets', index, { fairMarketValue: +e.target.value })} /></div>
               <div className="field"><label>Tickets per purchase</label><input type="number" min="0" value={record.ticketsPerPurchase ?? 0} onChange={e => updateRecord('individualTickets', index, { ticketsPerPurchase: +e.target.value })} /></div>
               <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => typeAvailability('individualTickets', index, e.target.value)} onBlur={raiseTicketLimits} /></div>
-              <div className="field"><label>Visible</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('individualTickets', index, { visible: !record.visible })} /></div></div>
+              <div className="field"><label>Visible</label><div className="toggle-row compact"><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('individualTickets', index, { visible: !record.visible })} /></div></div>
               {renderCustomQuestions('individualTickets', record, index)}
             </div>
           </div>
@@ -1053,7 +1102,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
 
         <div className="field span-full">
           <div className="section-pane-actions">
-            <div className="help"><strong>Sponsor levels</strong> — maps to /ajax/post_sponsor_ticket.php later.</div>
+            <div className="help"><strong>Sponsor levels</strong> — sponsorship packages available on this page.</div>
             <button type="button" className="btn btn-outline btn-sm" onClick={() => addRecord('sponsors', { ...sponsorDefaults, title: `Sponsor Level ${page.sponsors.length + 1}` })}><i className="fa-solid fa-plus"></i> Add sponsor</button>
           </div>
         </div>
@@ -1069,7 +1118,7 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <div className="field"><label>FMV</label><input type="number" min="0" value={record.fairMarketValue ?? 0} onChange={e => updateRecord('sponsors', index, { fairMarketValue: +e.target.value })} /></div>
               <div className="field"><label>Tickets per purchase</label><input type="number" min="0" value={record.ticketsPerPurchase ?? 0} onChange={e => updateRecord('sponsors', index, { ticketsPerPurchase: +e.target.value })} /></div>
               <div className="field"><label>Availability</label><input type="number" min="0" value={record.availability ?? 0} onChange={e => typeAvailability('sponsors', index, e.target.value)} onBlur={raiseTicketLimits} /></div>
-              <div className="field"><label>Visible</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('sponsors', index, { visible: !record.visible })} /></div></div>
+              <div className="field"><label>Visible</label><div className="toggle-row compact"><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('sponsors', index, { visible: !record.visible })} /></div></div>
               {renderCustomQuestions('sponsors', record, index)}
             </div>
           </div>
@@ -1113,18 +1162,12 @@ export function TicketPagesBody({ data, items, set, basics = {}, api = {} }) {
               <div className="field"><label>Description</label><input type="text" value={record.description || ''} onChange={e => updateRecord('selections', index, { description: e.target.value })} /></div>
               <div className="field"><label>Show on</label><select value={getSelectionShowOnValue(record)} onChange={e => updateRecord('selections', index, parseSelectionShowOnValue(e.target.value))}>{selectionShowOnOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select><div className="help">Match ClickBid selection visibility.</div></div>
               <div className="field"><label>Quantity</label><input type="number" min="0" value={record.quantity ?? 0} onChange={e => updateRecord('selections', index, { quantity: +e.target.value })} /></div>
-              <div className="field"><label>Visible</label><div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('selections', index, { visible: !record.visible })} /></div></div>
+              <div className="field"><label>Visible</label><div className="toggle-row compact"><div className="sub">Show online</div><Switch on={record.visible !== false} onClick={() => updateRecord('selections', index, { visible: !record.visible })} /></div></div>
             </div>
           </div>
         ))}
 
 
-        <div className="field span-full">
-          <div className="callout warn">
-            <i className="fa-solid fa-wand-magic-sparkles"></i>
-            <div><strong>Faker hook reserved</strong> — schema includes <code>useFaker</code>, but ticket faker generation is intentionally deferred until the manual/preset browser fallback flow is stable.</div>
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -1208,14 +1251,14 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Seed ticket sales</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Run public ticket checkout after create.</div>
             <Switch on={purchase.enabled !== false} onClick={() => commitPurchase({ enabled: purchase.enabled === false })} />
           </div>
         </div>
         <div className="field">
           <label>Realistic data (faker)</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Generate realistic purchaser and guest details.</div>
             <Switch on={activity.useFaker !== false} onClick={() => commit({ useFaker: activity.useFaker === false })} />
           </div>
@@ -1290,7 +1333,7 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Add donation</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Adds the first visible donation item to each purchase.</div>
             <Switch on={Boolean(purchase.addDonation)} onClick={() => commitPurchase({ addDonation: !purchase.addDonation })} />
           </div>
@@ -1317,7 +1360,7 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Seed bids</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Place fast bids and max bids after create.</div>
             <Switch on={auction.enabled} onClick={() => commitAuction({ enabled: !auction.enabled })} />
           </div>
@@ -1332,14 +1375,14 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Include silent items</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Use seeded silent items as bid targets.</div>
             <Switch on={auction.includeSilent !== false} onClick={() => commitAuction({ includeSilent: auction.includeSilent === false })} />
           </div>
         </div>
         <div className="field">
           <label>Include live items</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Use seeded live items as bid targets.</div>
             <Switch on={auction.includeLive !== false} onClick={() => commitAuction({ includeLive: auction.includeLive === false })} />
           </div>
@@ -1355,7 +1398,7 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Seed donation activity</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Make direct donations outside ticket checkout.</div>
             <Switch on={donations.enabled} onClick={() => commitDonations({ enabled: !donations.enabled })} />
           </div>
@@ -1387,7 +1430,7 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
         </div>
         <div className="field">
           <label>Seed butler checkouts</label>
-          <div className="toggle-row" style={{ height: 40, padding: '8px 12px' }}>
+          <div className="toggle-row compact">
             <div className="sub">Check out winners with Other payment types.</div>
             <Switch on={butler.enabled} onClick={() => commitButler({ enabled: !butler.enabled })} />
           </div>
@@ -1443,6 +1486,7 @@ export function PostCreateActivityBody({ data, ticketPages, auctionSettings, set
 
 export function SettingsBody({ data, set, onSwitchEnv, onTestConnection, testState, testError, onSaveProfile, onLoadProfile, onDeleteProfile, guide = false }) {
   const [showOrg, setShowOrg] = useState(false);
+  const [showAdminPass, setShowAdminPass] = useState(false);
   // First-run guided checklist: steps check off from live state; the current
   // step's control gets a pulse highlight and is scrolled into view.
   // Env has a default (stage), so "done" can't come from the value alone —
@@ -1562,9 +1606,15 @@ export function SettingsBody({ data, set, onSwitchEnv, onTestConnection, testSta
       <div className={`field ${guideStep === 'token' ? 'is-guided' : ''}`} ref={el => { guideRefs.current.token = el; }}>
         <label>Org bearer token <span className="req">*</span></label>
         {guideStep === 'token' && <div className="coach-inline"><i className="fa-solid fa-arrow-down" /> Paste the token you copied from API Settings here</div>}
-        <div style={{ position: 'relative' }}>
+        <div className="with-suffix">
           <input type={showOrg ? 'text' : 'password'} value={data.orgToken} onChange={e => set({ orgToken: e.target.value })} placeholder="Organization-scoped token" />
-          <button onClick={() => setShowOrg(s => !s)} style={{ position: 'absolute', right: 8, top: 6, background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b', padding: 6 }}>
+          <button
+            type="button"
+            className="suffix-btn"
+            onClick={() => setShowOrg(s => !s)}
+            aria-label={showOrg ? 'Hide org bearer token' : 'Show org bearer token'}
+            title={showOrg ? 'Hide token' : 'Show token'}
+          >
             <i className={`fa-regular ${showOrg ? 'fa-eye-slash' : 'fa-eye'}`}></i>
           </button>
         </div>
@@ -1590,7 +1640,18 @@ export function SettingsBody({ data, set, onSwitchEnv, onTestConnection, testSta
       </div>
       <div className={`field ${guideStep === 'creds' ? 'is-guided' : ''}`}>
         <label>Admin login password</label>
-        <input type="password" value={data.adminPassword || ''} onChange={e => set({ adminPassword: e.target.value })} placeholder="Admin UI password for fallback" />
+        <div className="with-suffix">
+          <input type={showAdminPass ? 'text' : 'password'} value={data.adminPassword || ''} onChange={e => set({ adminPassword: e.target.value })} placeholder="Admin UI password for fallback" />
+          <button
+            type="button"
+            className="suffix-btn"
+            onClick={() => setShowAdminPass(s => !s)}
+            aria-label={showAdminPass ? 'Hide admin password' : 'Show admin password'}
+            title={showAdminPass ? 'Hide password' : 'Show password'}
+          >
+            <i className={`fa-regular ${showAdminPass ? 'fa-eye-slash' : 'fa-eye'}`}></i>
+          </button>
+        </div>
         <div className="help">Saved locally only. Exported recipes never include credentials.</div>
       </div>
       <div className="field span-full" style={{ display: 'flex', alignItems: 'center', gap: 12 }} ref={el => { guideRefs.current.test = el; }}>
@@ -1598,8 +1659,8 @@ export function SettingsBody({ data, set, onSwitchEnv, onTestConnection, testSta
           <i className={`fa-solid ${testState === 'testing' ? 'fa-spinner fa-spin' : 'fa-plug'}`}></i>
           {testState === 'testing' ? ' Testing…' : testState === 'ok' ? ' Connected' : testState === 'fail' ? ' Connection failed' : ' Test connection'}
         </button>
-        {testState === 'ok' && <span style={{ color: '#166534', fontWeight: 600 }}>✓ Connected to {data.env} / org {data.organizationId}</span>}
-        {testState === 'fail' && testError && <span style={{ color: '#b91c1c' }}>{testError}</span>}
+        {testState === 'ok' && <span className="status-ok" style={{ fontWeight: 600 }}>✓ Connected to {data.env} / org {data.organizationId}</span>}
+        {testState === 'fail' && testError && <span className="status-error">{testError}</span>}
       </div>
       <div className="field span-full" style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }} ref={el => { guideRefs.current.save = el; }}>
         <button className={`btn btn-outline ${guideStep === 'save' ? 'guide-pulse' : ''}`} disabled={!data.organizationId || !data.orgToken} onClick={onSaveProfile}>

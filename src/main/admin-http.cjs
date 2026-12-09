@@ -13,6 +13,7 @@ const {
   withRetry,
   buildTicketPageItemAttachmentPlans,
   buildTicketPagePlans,
+  adminEventUrl,
   ticketPagePublicUrl,
   extractCreatedTicketId,
   resolveSelectionSelectable,
@@ -37,10 +38,41 @@ const {
 // indefinitely; raise if a real admin call legitimately runs longer.
 const ADMIN_REQUEST_TIMEOUT_MS = 30000;
 const SESSION_TTL_MS = 15 * 60 * 1000;
-const QUANTITY_TIER_CONCURRENCY = 4;
-const TICKET_RECORD_CONCURRENCY = 4;
-const TICKET_PURCHASE_HTTP_CONCURRENCY = 6;
-const POST_CREATE_ACTIVITY_CONCURRENCY = 4;
+const QUANTITY_TIER_CONCURRENCY = 6;
+const TICKET_RECORD_CONCURRENCY = 6;
+const TICKET_PURCHASE_HTTP_CONCURRENCY = 7;
+const CREDIT_CARD_HTTP_CONCURRENCY = 5;
+const POST_CREATE_ACTIVITY_CONCURRENCY = 6;
+const BUTLER_PROBE_CONCURRENCY = 5;
+
+function createAbortError(message = 'Run cancelled by user') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  err.code = 'run_cancelled';
+  err.cancelled = true;
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : createAbortError();
+  }
+}
+
+function combineSignals(timeoutMs, externalSignal) {
+  throwIfAborted(externalSignal);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeoutSignal, externalSignal]);
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(externalSignal.reason || createAbortError());
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  externalSignal.addEventListener('abort', onAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+  return controller.signal;
+}
 
 function createJar() {
   const jar = new Map();
@@ -117,11 +149,13 @@ function scrapeOrgForm(html) {
   };
 }
 
-function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = createJar(), allowSubdomains = false }) {
+function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = createJar(), allowSubdomains = false, defaultSignal = null }) {
   const base = String(baseUrl).replace(/\/$/, '');
 
-  const raw = async (url, { method = 'GET', form, json, headers = {} } = {}) => {
+  const raw = async (url, { method = 'GET', form, json, headers = {}, signal = null } = {}) => {
     assertAllowed(url, allowlist, { allowSubdomains });
+    const effectiveSignal = signal || defaultSignal;
+    throwIfAborted(effectiveSignal);
     const reqHeaders = {
       ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
       ...(json !== undefined ? { 'Content-Type': 'application/json', Accept: 'application/json' } : {}),
@@ -136,7 +170,7 @@ function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = cr
       headers: reqHeaders,
       body,
       redirect: 'manual',
-      signal: AbortSignal.timeout(ADMIN_REQUEST_TIMEOUT_MS),
+      signal: combineSignals(ADMIN_REQUEST_TIMEOUT_MS, effectiveSignal),
     });
     jar.absorb(resp);
     return resp;
@@ -150,7 +184,7 @@ function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = cr
       const loc = resp.headers.get('location');
       if (!loc || status < 300 || status >= 400) break;
       cur = new URL(loc, cur).href;
-      resp = await raw(cur, { method: 'GET' });
+      resp = await raw(cur, { method: 'GET', signal: opts.signal || null });
       status = resp.status;
     }
     return { url: cur, status, headers: resp.headers, body: await resp.text().catch(() => '') };
@@ -613,7 +647,8 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
     }
     const xsrfCookie = session.jar.get('XSRF-TOKEN');
     const xsrfHeader = safeDecodeUriComponent(xsrfCookie);
-    for (const name of requested.customPaymentTypes) {
+    const createdTypeMap = new Map();
+    const customTypeResults = await mapWithConcurrency(requested.customPaymentTypes, 4, async (name) => {
       try {
         const r = await session.request('POST', `${base}/app/public/admin/${eventSlug}/custom-payment-types`, {
           json: { name },
@@ -627,13 +662,28 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
         });
         const body = parseJsonSafe(r.body);
         if (r.status < 400 && body.success) {
-          record({ setting: 'customPaymentTypes', applied: true, name, id: body.custom_payment_type?.id });
-        } else {
-          warnings.push({ setting: 'customPaymentTypes', name, message: body.message || `HTTP ${r.status}` });
+          return { ok: true, name, id: body.custom_payment_type?.id };
         }
+        return { ok: false, name, message: body.message || `HTTP ${r.status}` };
       } catch (error) {
-        warnings.push({ setting: 'customPaymentTypes', name, message: error.message });
+        return { ok: false, name, message: error.message };
       }
+    });
+    for (const res of customTypeResults) {
+      if (res.ok) {
+        record({ setting: 'customPaymentTypes', applied: true, name: res.name, id: res.id });
+        if (res.id) {
+          createdTypeMap.set(res.name.toLowerCase(), { id: String(res.id), name: res.name });
+        }
+      } else {
+        warnings.push({ setting: 'customPaymentTypes', name: res.name, message: res.message });
+      }
+    }
+    if (createdTypeMap.size > 0) {
+      if (!entry.customPaymentTypesByEvent) entry.customPaymentTypesByEvent = new Map();
+      const existing = entry.customPaymentTypesByEvent.get(String(eventId)) || new Map();
+      for (const [k, v] of createdTypeMap) existing.set(k, v);
+      entry.customPaymentTypesByEvent.set(String(eventId), existing);
     }
   }
 
@@ -675,10 +725,12 @@ async function httpSaveCustomQuestion(session, targetType, targetId, question) {
   const normalizedRequired = normalizedShowOn === 'guest' ? '0' : (question?.required ? '1' : '0');
   const normalizedActive = question?.isActive === false ? '0' : '1';
 
-  if (normalizedType !== 'pick_list') await saveField('type', normalizedType, questionId);
-  if (normalizedShowOn !== 'ticket') await saveField('show_on', normalizedShowOn, questionId);
-  if (normalizedRequired !== '0') await saveField('is_required', normalizedRequired, questionId);
-  if (normalizedActive !== '1') await saveField('is_active', normalizedActive, questionId);
+  const metaUpdates = [];
+  if (normalizedType !== 'pick_list') metaUpdates.push(saveField('type', normalizedType, questionId));
+  if (normalizedShowOn !== 'ticket') metaUpdates.push(saveField('show_on', normalizedShowOn, questionId));
+  if (normalizedRequired !== '0') metaUpdates.push(saveField('is_required', normalizedRequired, questionId));
+  if (normalizedActive !== '1') metaUpdates.push(saveField('is_active', normalizedActive, questionId));
+  if (metaUpdates.length > 0) await Promise.all(metaUpdates);
 
   if (normalizedType === 'pick_list') {
     for (const answer of Array.isArray(question?.answers) ? question.answers : []) {
@@ -772,6 +824,9 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
       currentFormName = targetFormName;
     }
     if (!firstCreatedFormName) firstCreatedFormName = currentFormName;
+    // Remember the form ID so httpApplyPostItemConfig can skip re-fetching ticket_form.php.
+    if (!entry.ticketFormIds) entry.ticketFormIds = new Map();
+    entry.ticketFormIds.set(`${eventId}:${currentFormName}`, String(ticketFormId));
 
     const toggleOverrides = [
       ['no_link', '#onchange-no_link', settings.allowGuestUpdates ? '1' : '0'],
@@ -844,7 +899,7 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
       },
     ];
 
-    for (const spec of recordSpecs) {
+    const specResults = await Promise.all(recordSpecs.map(async (spec) => {
       const results = await mapWithConcurrency(spec.items, recordConcurrency, async (rec) => {
         const label = spec.labelFor(rec);
         const r = await session.request('POST', `${base}/ajax/${spec.endpoint}`, {
@@ -868,10 +923,12 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
         const failed = r.status >= 400 || (body.resultCode && body.resultCode !== '001') || !recId;
         const qApplied = [];
         if (!failed) {
-          for (const q of Array.isArray(rec.customQuestions) ? rec.customQuestions : []) {
+          const questions = Array.isArray(rec.customQuestions) ? rec.customQuestions : [];
+          const qResults = await mapWithConcurrency(questions, 3, async (q) => {
             await httpSaveCustomQuestion(session, spec.questionTargetType, recId, q);
-            qApplied.push({ section: 'ticketPageCustomQuestion', type: spec.type, formName: currentFormName, record: label, question: q.question || 'Custom question' });
-          }
+            return { section: 'ticketPageCustomQuestion', type: spec.type, formName: currentFormName, record: label, question: q.question || 'Custom question' };
+          });
+          qApplied.push(...qResults);
         }
         return {
           id: failed ? null : recId,
@@ -880,6 +937,9 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
           error: failed ? (body.reason || body.message || `${spec.endpoint.replace('.php', '')} failed (HTTP ${r.status})`) : null,
         };
       });
+      return { spec, results };
+    }));
+    for (const { spec, results } of specResults) {
       for (const res of results) {
         if (res.error) {
           warnings.push({ section: 'ticketPageRecord', type: spec.type, formName: currentFormName, name: res.name, message: res.error });
@@ -892,13 +952,11 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
     }
 
     // 4. Selections
-    for (const selection of Array.isArray(pageConfig.selections) ? pageConfig.selections : []) {
-      const choice = String(selection?.name || '').trim();
-      if (!choice) continue;
+    const validSelections = (Array.isArray(pageConfig.selections) ? pageConfig.selections : [])
+      .map((selection) => ({ selection, choice: String(selection?.name || '').trim() }))
+      .filter((item) => Boolean(item.choice));
+    const selectionResults = await mapWithConcurrency(validSelections, recordConcurrency, async ({ selection, choice }) => {
       const selectable = resolveSelectionSelectable(selection, createdTargets, ticketFormId);
-      if (selectable.warning) {
-        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, message: selectable.warning });
-      }
       const r = await session.request('POST', `${base}/ajax/admin/modify-tickets.php`, {
         form: {
           action: 'save-meal-choice',
@@ -912,10 +970,16 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
       const body = parseJsonSafe(r.body);
-      if (r.status >= 400 || !body?.success) {
-        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, message: body?.message || `HTTP ${r.status}` });
+      return { choice, selectable, status: r.status, body };
+    });
+    for (const res of selectionResults) {
+      if (res.selectable.warning) {
+        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: res.choice, message: res.selectable.warning });
+      }
+      if (res.status >= 400 || !res.body?.success) {
+        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: res.choice, message: res.body?.message || `HTTP ${res.status}` });
       } else {
-        applied.push({ section: 'ticketPageSelection', formName: currentFormName, name: choice, id: body?.selection?.id || null, showOn: selectable.label });
+        applied.push({ section: 'ticketPageSelection', formName: currentFormName, name: res.choice, id: res.body?.selection?.id || null, showOn: res.selectable.label });
       }
     }
 
@@ -992,7 +1056,7 @@ async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionP
       eventId: id,
       eventSlug,
       eventName: e.name,
-      adminUrl: `${base}/events/${eventSlug}`,
+      adminUrl: adminEventUrl(base, eventSlug),
       publicUrl: ticketPagesResult?.publicUrl || ticketPagePublicUrl(base, eventSlug),
       auctionSettings: auctionSettingsResult,
       ticketPages: ticketPagesResult,
@@ -1061,6 +1125,8 @@ async function httpApplyPostItemConfig(payload, { fetchImpl = fetch, allowlist, 
     }
     const csrf = scrapeCsrfMeta(butler.body);
     if (!csrf) throw new Error('Could not read CSRF token for HTTP post-item config; aborting so browser fallback can handle it.');
+    if (!entry.butlerCsrfByEvent) entry.butlerCsrfByEvent = new Map();
+    entry.butlerCsrfByEvent.set(String(payload.eventId), csrf);
 
     const applied = [], skipped = [], warnings = [];
     const postForm = (url, form) => session.request('POST', url, {
@@ -1096,17 +1162,23 @@ async function httpApplyPostItemConfig(payload, { fetchImpl = fetch, allowlist, 
 
     const donationItems = Array.isArray(payload.donationItems) ? payload.donationItems : [];
     const plans = buildTicketPageItemAttachmentPlans(payload.ticketPages, quantityItems, donationItems);
-    for (const plan of plans) {
-      if (plan.resolvedItems.length === 0) continue;
-      const form = await session.request('GET', `${base}/admin/ticket_form.php?form_name=${encodeURIComponent(plan.formName)}`);
-      const formId = scrapeTicketFormId(form.body);
+    const activePlans = plans.filter((plan) => plan.resolvedItems.length > 0);
+    const syncResults = await mapWithConcurrency(activePlans, tierConcurrency, async (plan) => {
+      let formId = entry.ticketFormIds?.get(`${payload.eventId}:${plan.formName}`) || '';
+      if (!formId) {
+        const form = await session.request('GET', `${base}/admin/ticket_form.php?form_name=${encodeURIComponent(plan.formName)}`);
+        formId = scrapeTicketFormId(form.body);
+      }
       const body = new URLSearchParams();
       body.append('action', 'sync-items');
       body.append('formId', String(formId));
       for (const it of plan.resolvedItems) body.append('itemIds[]', String(it.id));
       const r = await postForm(`${base}/ajax/admin/ticket-form.php`, body);
       const ok = r.status < 400 && parseJsonSafe(r.body)?.success !== false;
-      if (!ok) warnings.push({ section: 'ticketPageItems', formName: plan.formName, message: `sync-items failed (HTTP ${r.status})` });
+      return { plan, ok, status: r.status };
+    });
+    for (const { plan, ok, status } of syncResults) {
+      if (!ok) warnings.push({ section: 'ticketPageItems', formName: plan.formName, message: `sync-items failed (HTTP ${status})` });
       else applied.push({ section: 'ticketPageItems', formName: plan.formName, itemCount: plan.resolvedItems.length });
     }
 
@@ -1391,13 +1463,16 @@ async function requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId
   throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: ${statuses.join(', ')}`);
 }
 
-function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug, allowlist }) {
+function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug, allowlist, signal = null }) {
   const cache = new Map();
+  let loginCount = 0;
 
   const authenticate = async (bidderId) => {
+    throwIfAborted(signal);
+    loginCount += 1;
     const tokenData = await requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId);
 
-    const bidderRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
+    const bidderRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist, defaultSignal: signal });
     const loginResp = await bidderRequester.request('POST', `${base}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
       form: { bidder_id: String(bidderId), token: String(tokenData.token) },
     });
@@ -1429,6 +1504,9 @@ function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug,
     discard(bidderId) {
       cache.delete(String(bidderId));
     },
+    getLoginCount() {
+      return loginCount;
+    },
   };
 }
 
@@ -1443,11 +1521,72 @@ function bidappJsonHeaders(csrfToken, xsrfToken = '') {
 }
 
 const stripePublishableKeyCache = new Map();
+const recaptchaGatedHosts = new Set();
+const RECAPTCHA_HOST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-async function getCachedStripePublishableKey(session, base, organizationId) {
+function recaptchaCacheFile(sessionDir) {
+  return sessionDir ? path.join(sessionDir, 'recaptcha-hosts.json') : null;
+}
+
+function loadPersistedRecaptchaHosts(sessionDir) {
+  const file = recaptchaCacheFile(sessionDir);
+  if (!file) return;
+  try {
+    if (!fs.existsSync(file)) return;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const now = Date.now();
+    const entries = Array.isArray(parsed) ? parsed : [];
+    for (const item of entries) {
+      const host = String(item?.host || '').trim().toLowerCase();
+      const ts = Number(item?.ts) || 0;
+      if (host && (now - ts) < RECAPTCHA_HOST_TTL_MS) {
+        recaptchaGatedHosts.add(host);
+      }
+    }
+  } catch (_) { /* best-effort cache load */ }
+}
+
+function persistRecaptchaHost(sessionDir, host) {
+  const cleanHost = String(host || '').trim().toLowerCase();
+  if (!cleanHost) return;
+  recaptchaGatedHosts.add(cleanHost);
+  const file = recaptchaCacheFile(sessionDir);
+  if (!file) return;
+  try {
+    const now = Date.now();
+    let existing = [];
+    if (fs.existsSync(file)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (Array.isArray(parsed)) existing = parsed;
+      } catch (_) { existing = []; }
+    }
+    const byHost = new Map();
+    for (const item of existing) {
+      const h = String(item?.host || '').trim().toLowerCase();
+      const ts = Number(item?.ts) || 0;
+      if (h && (now - ts) < RECAPTCHA_HOST_TTL_MS) byHost.set(h, ts);
+    }
+    byHost.set(cleanHost, now);
+    const out = [...byHost.entries()].map(([h, ts]) => ({ host: h, ts }));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(out, null, 2), 'utf8');
+    fs.renameSync(`${file}.tmp`, file);
+  } catch (_) { /* best-effort cache save */ }
+}
+
+function hostKeyFromUrl(urlStr) {
+  try {
+    return new URL(String(urlStr || '')).hostname.toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+async function getCachedStripePublishableKey(requester, base, organizationId) {
   const key = `${base}|${organizationId}`;
   if (stripePublishableKeyCache.has(key)) return stripePublishableKeyCache.get(key);
-  const resp = await session.request('GET', `${base}/app/public/api/stripe/v3/organizations/${organizationId}/key`, {
+  const resp = await requester.request('GET', `${base}/app/public/api/stripe/v3/organizations/${organizationId}/key`, {
     headers: { Accept: 'application/json' },
   });
   const body = parseJsonSafe(resp.body);
@@ -1468,22 +1607,37 @@ function isRecaptchaChallenge(status, body) {
 }
 
 // 1. Ticket purchases over HTTP (API + Direct Stripe, with split CC browser handoff on reCAPTCHA block)
-async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eventSlug, payload, normalized, purchaseConcurrency }) {
+async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eventSlug, payload, normalized, purchaseConcurrency, cardConcurrency = CREDIT_CARD_HTTP_CONCURRENCY, onDeferredCreditCards, signal, reportProgress, sessionDir }) {
+  const startedAt = Date.now();
   const localApplied = [];
   const localSkipped = [];
   const localWarnings = [];
   let browserRetryTicketPurchases = null;
+  let ccHandoffSec = null;
+  let nonCardFallbackValidates = 0;
+
+  const withMetrics = () => ({
+    applied: localApplied,
+    skipped: localSkipped,
+    warnings: localWarnings,
+    browserRetryTicketPurchases,
+    metrics: {
+      ticketsSec: Number(((Date.now() - startedAt) / 1000).toFixed(1)),
+      ccHandoffSec,
+      nonCardFallbackValidates,
+    },
+  });
 
   if (normalized.ticketPurchases?.enabled === false) {
         localSkipped.push({ section: 'ticketPurchase', reason: 'disabled' });
-        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, browserRetryTicketPurchases };
+        return withMetrics();
       }
 
       const resolvedTarget = resolvePostCreatePurchaseTarget(normalized, payload.ticketPages);
       if (resolvedTarget.warning && !resolvedTarget.targetConfig) {
         localSkipped.push({ section: 'ticketPurchase', reason: resolvedTarget.warning });
         localWarnings.push({ section: 'ticketPurchase', message: resolvedTarget.warning });
-        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, browserRetryTicketPurchases };
+        return withMetrics();
       }
 
       const paymentSupport = resolveTicketPurchasePaymentSupport(resolvedTarget.pageConfig);
@@ -1503,13 +1657,92 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
       }
 
       if (supportedPlan.length > 0) {
+        throwIfAborted(signal);
         const formName = resolvedTarget.formName || 'tix';
         const directPublicUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}`;
-        const publicFetcher = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist, allowSubdomains: true });
+        const donationFlags = assignDonationFlags(supportedPlan, normalized.ticketPurchases?.donationPurchaseCount);
+        const requestedDonationAmt = Number(normalized.ticketPurchases?.donationAmount) || 0;
+        const indexedPlan = supportedPlan.map((paymentMethod, purchaseIndex) => ({ paymentMethod, purchaseIndex }));
+        const nonCardTasks = indexedPlan.filter((t) => t.paymentMethod !== 'credit_card');
+        const cardTasks = indexedPlan.filter((t) => t.paymentMethod === 'credit_card');
+        const hostKey = hostKeyFromUrl(base);
+
+        let creditCardBlockedByRecaptcha = Boolean(hostKey && recaptchaGatedHosts.has(hostKey) && cardTasks.length > 0);
+        let creditCardBlockReason = creditCardBlockedByRecaptcha
+          ? `Cached reCAPTCHA gate for ${hostKey}; handing credit-card checkouts directly to browser.`
+          : '';
+        let earlyHandoffId = null;
+        let earlyHandoffTriggered = false;
+        const deferredCreditCards = [];
+        let completedTicketCount = 0;
+        let activeTicketTotal = creditCardBlockedByRecaptcha ? nonCardTasks.length : indexedPlan.length;
+        let resolvedPublicUrlForHandoff = directPublicUrl;
+        reportProgress?.('tickets', 0, activeTicketTotal);
+
+        const buildRetrySummary = (items) => {
+          if (!items.length) return null;
+          return {
+            count: items.length,
+            donationCount: items.filter((d) => d.addDonation).length,
+            donationAmount: requestedDonationAmt,
+            formName,
+            publicUrl: resolvedPublicUrlForHandoff || directPublicUrl,
+            requiresInteractiveRecaptcha: creditCardBlockedByRecaptcha,
+            reason: creditCardBlockReason || items[0].reason || 'Direct Stripe credit-card checkout requires browser handoff.',
+            ordinals: items.map((d) => ({
+              purchaseIndex: d.purchaseIndex,
+              addDonation: d.addDonation,
+            })),
+            ...(earlyHandoffId ? { handoffId: earlyHandoffId } : {}),
+          };
+        };
+
+        const triggerEarlyCreditCardHandoff = () => {
+          if (earlyHandoffTriggered || cardTasks.length === 0) return;
+          earlyHandoffTriggered = true;
+          ccHandoffSec = Number(((Date.now() - startedAt) / 1000).toFixed(1));
+          activeTicketTotal = nonCardTasks.length;
+          reportProgress?.('tickets', completedTicketCount, activeTicketTotal);
+          if (typeof onDeferredCreditCards !== 'function') return;
+          const allCardItems = cardTasks.map((t) => ({
+            purchaseIndex: t.purchaseIndex,
+            addDonation: donationFlags[t.purchaseIndex] === true,
+            reason: creditCardBlockReason,
+          }));
+          const retryInfo = buildRetrySummary(allCardItems);
+          try {
+            const id = onDeferredCreditCards(retryInfo);
+            if (typeof id === 'string' && id) earlyHandoffId = id;
+          } catch (_) { /* caller falls back to sequential handoff if early launch fails */ }
+        };
+
+        // If this host already required reCAPTCHA on an earlier run, launch the off-screen
+        // browser checkout immediately at T=0 before even fetching the public ticket HTML.
+        if (creditCardBlockedByRecaptcha) {
+          triggerEarlyCreditCardHandoff();
+        }
+
+        // If there are no non-CC tickets to execute over HTTP and all CC tickets were
+        // immediately handed off to the browser, skip scraping the ticket HTML altogether.
+        if (creditCardBlockedByRecaptcha && nonCardTasks.length === 0) {
+          for (const task of cardTasks) {
+            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex);
+            deferredCreditCards.push({
+              purchaseIndex: task.purchaseIndex,
+              addDonation: donationFlags[task.purchaseIndex] === true,
+              targetLabel: purchaseTarget.targetLabel,
+              reason: creditCardBlockReason,
+            });
+          }
+          browserRetryTicketPurchases = buildRetrySummary(deferredCreditCards);
+          return withMetrics();
+        }
+
+        const publicFetcher = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist, allowSubdomains: true, defaultSignal: signal });
         let publicUrl = directPublicUrl;
         let publicResp = await publicFetcher.request('GET', directPublicUrl);
         if (publicResp.status >= 400) {
-          const modifyResp = await session.request('GET', `${base}/admin/modify_tickets.php?form_name=${encodeURIComponent(formName)}`);
+          const modifyResp = await session.request('GET', `${base}/admin/modify_tickets.php?form_name=${encodeURIComponent(formName)}`, { signal });
           const launchUrl = scrapeLaunchTicketUrl(modifyResp.body, base);
           if (launchUrl) {
             publicUrl = launchUrl;
@@ -1520,30 +1753,24 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
           throw new Error(`Public ticket page returned HTTP ${publicResp.status} for ${formName}.`);
         }
         const snapshot = scrapePublicTicketFormSnapshot(publicResp.body, publicResp.url || publicUrl);
+        resolvedPublicUrlForHandoff = snapshot.publicUrl || publicUrl;
         const hasAnyTarget = Object.values(snapshot.targets || {}).some((arr) => Array.isArray(arr) && arr.length > 0);
         if (!hasAnyTarget) {
           throw new Error(`Could not resolve ticket options from HTML for ${formName}.`);
         }
         const resolvedOrgId = snapshot.organizationId || String(payload.organizationId || '');
         const resolvedEventId = snapshot.eventId || String(payload.eventId || '');
-        const donationFlags = assignDonationFlags(supportedPlan, normalized.ticketPurchases?.donationPurchaseCount);
-        const hasCreditCard = supportedPlan.includes('credit_card');
-        if (hasCreditCard && (!resolvedOrgId || !resolvedEventId)) {
+        const hasHttpCreditCard = cardTasks.length > 0 && !creditCardBlockedByRecaptcha;
+        if (hasHttpCreditCard && (!resolvedOrgId || !resolvedEventId)) {
           throw new Error(`Could not resolve Stripe ticket form metadata from HTML for ${formName}.`);
         }
-        const publishableKey = hasCreditCard
-          ? await getCachedStripePublishableKey(session, base, resolvedOrgId)
-          : null;
 
         const validateUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}/validate`;
         const storeUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}`;
-        const requestedDonationAmt = Number(normalized.ticketPurchases?.donationAmount) || 0;
+        let nonCardValidateRequired = false;
 
-        let creditCardBlockedByRecaptcha = false;
-        let creditCardBlockReason = '';
-        const deferredCreditCards = [];
-
-        const results = await mapWithConcurrency(supportedPlan, purchaseConcurrency, async (paymentMethod, purchaseIndex) => {
+        const runSinglePurchase = async ({ paymentMethod, purchaseIndex }) => {
+          throwIfAborted(signal);
           const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseIndex);
           const addDonation = donationFlags[purchaseIndex] === true;
           if (paymentMethod === 'credit_card' && creditCardBlockedByRecaptcha) {
@@ -1562,8 +1789,9 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
             : null;
           try {
             const outcome = await withRetry(async () => {
+              throwIfAborted(signal);
               // Use a per-purchase guest requester so public ticket checkouts never contend on the admin PHP/Laravel session lock.
-              const guestRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
+              const guestRequester = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist, defaultSignal: signal });
               const { purchaser, purchaseType, unitCount, expectedGuests, guestSeeds } = buildTicketPurchaseSeedData(
                 normalized,
                 purchaseTarget,
@@ -1581,9 +1809,14 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
               const donationApplied = Boolean(donationOption);
               const requestData = buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount, donationOption);
 
-              const valResp = await guestRequester.request('POST', validateUrl, { json: requestData });
-              if (valResp.status >= 400) {
-                throw new Error(`HTTP ticket purchase failed at validate (HTTP ${valResp.status}): ${String(valResp.body).slice(0, 400)}`);
+              // Skip /validate for non-CC purchases (cuts 50% of ticket HTTP calls); fall back
+              // automatically if /store ever returns 400/422 without prior validation.
+              const needsValidateFirst = paymentMethod === 'credit_card' || nonCardValidateRequired;
+              if (needsValidateFirst) {
+                const valResp = await guestRequester.request('POST', validateUrl, { json: requestData });
+                if (valResp.status >= 400) {
+                  throw new Error(`HTTP ticket purchase failed at validate (HTTP ${valResp.status}): ${String(valResp.body).slice(0, 400)}`);
+                }
               }
 
               let paymentIntentId = false;
@@ -1625,6 +1858,10 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
                   throw err;
                 }
 
+                // Fetch Stripe key via public requester (never contending on admin PHP session)
+                // and only after create-payment succeeds (never wasted when reCAPTCHA gates it).
+                const publishableKey = await getCachedStripePublishableKey(guestRequester, base, resolvedOrgId);
+
                 const pm = await postStripeApi(fetchImpl, 'https://api.stripe.com/v1/payment_methods', publishableKey, {
                   type: 'card',
                   'card[number]': '4242424242424242',
@@ -1658,9 +1895,18 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
                 paymentIntentId = intentBody.paymentIntentId;
               }
 
-              const storeResp = await guestRequester.request('POST', storeUrl, {
+              let storeResp = await guestRequester.request('POST', storeUrl, {
                 json: paymentIntentId ? { ...requestData, paymentIntentId } : requestData,
               });
+              if (!needsValidateFirst && (storeResp.status === 400 || storeResp.status === 422)) {
+                nonCardValidateRequired = true;
+                nonCardFallbackValidates += 1;
+                const valResp = await guestRequester.request('POST', validateUrl, { json: requestData });
+                if (valResp.status >= 400) {
+                  throw new Error(`HTTP ticket purchase failed at validate (HTTP ${valResp.status}): ${String(valResp.body).slice(0, 400)}`);
+                }
+                storeResp = await guestRequester.request('POST', storeUrl, { json: requestData });
+              }
               if (storeResp.status >= 400) {
                 throw new Error(`HTTP ticket purchase failed at store (HTTP ${storeResp.status}): ${String(storeResp.body).slice(0, 400)}`);
               }
@@ -1674,9 +1920,11 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
               };
             }, {
               attempts: 3,
-              shouldRetry: (err) => !err?.nonRetryable,
+              shouldRetry: (err) => !err?.nonRetryable && !err?.cancelled && err?.name !== 'AbortError',
             });
 
+            completedTicketCount += 1;
+            reportProgress?.('tickets', completedTicketCount, activeTicketTotal);
             return {
               applied: {
                 section: 'ticketPurchase',
@@ -1696,9 +1944,12 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
               } : null,
             };
           } catch (error) {
+            if (error?.cancelled || error?.name === 'AbortError' || signal?.aborted) throw error;
             if (paymentMethod === 'credit_card' && error?.recaptchaRequired) {
               creditCardBlockedByRecaptcha = true;
               creditCardBlockReason = error.message;
+              if (hostKey) persistRecaptchaHost(sessionDir, hostKey);
+              triggerEarlyCreditCardHandoff();
               return {
                 deferredCreditCard: {
                   purchaseIndex,
@@ -1708,6 +1959,8 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
                 },
               };
             }
+            completedTicketCount += 1;
+            reportProgress?.('tickets', completedTicketCount, activeTicketTotal);
             return {
               warning: {
                 section: 'ticketPurchase',
@@ -1723,7 +1976,36 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
               },
             };
           }
-        });
+        };
+
+        // Run all non-CC purchases plus a single CC probe first so a reCAPTCHA-gated
+        // environment short-circuits without firing N wasted parallel create-payment calls.
+        const results = new Array(indexedPlan.length);
+
+        const firstBatch = (cardTasks.length > 0 && !creditCardBlockedByRecaptcha)
+          ? [cardTasks[0], ...nonCardTasks]
+          : nonCardTasks;
+        const firstBatchResults = await mapWithConcurrency(firstBatch, purchaseConcurrency, runSinglePurchase);
+        firstBatch.forEach((task, idx) => { results[task.purchaseIndex] = firstBatchResults[idx]; });
+
+        if (cardTasks.length > 0 && creditCardBlockedByRecaptcha) {
+          for (const task of cardTasks) {
+            if (results[task.purchaseIndex]) continue;
+            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex);
+            results[task.purchaseIndex] = {
+              deferredCreditCard: {
+                purchaseIndex: task.purchaseIndex,
+                addDonation: donationFlags[task.purchaseIndex] === true,
+                targetLabel: purchaseTarget.targetLabel,
+                reason: creditCardBlockReason,
+              },
+            };
+          }
+        } else if (cardTasks.length > 1) {
+          const remainingCards = cardTasks.slice(1);
+          const restResults = await mapWithConcurrency(remainingCards, Math.min(purchaseConcurrency, cardConcurrency), runSinglePurchase);
+          remainingCards.forEach((task, idx) => { results[task.purchaseIndex] = restResults[idx]; });
+        }
 
         for (const r of results) {
           if (r?.applied) localApplied.push(r.applied);
@@ -1733,27 +2015,15 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
         }
 
         if (deferredCreditCards.length > 0) {
-          browserRetryTicketPurchases = {
-            count: deferredCreditCards.length,
-            donationCount: deferredCreditCards.filter((d) => d.addDonation).length,
-            donationAmount: requestedDonationAmt,
-            formName,
-            publicUrl: snapshot.publicUrl || publicUrl,
-            requiresInteractiveRecaptcha: creditCardBlockedByRecaptcha,
-            reason: creditCardBlockReason || deferredCreditCards[0].reason || 'Direct Stripe credit-card checkout requires browser handoff.',
-            ordinals: deferredCreditCards.map((d) => ({
-              purchaseIndex: d.purchaseIndex,
-              addDonation: d.addDonation,
-            })),
-          };
+          browserRetryTicketPurchases = buildRetrySummary(deferredCreditCards);
         }
       }
 
-      return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, browserRetryTicketPurchases };
+      return withMetrics();
 }
 
 // 2. Auction bids (sequential per item, concurrent across distinct items)
-async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBidders, auctionItems, bidderPool, activityConcurrency }) {
+async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBidders, auctionItems, bidderPool, activityConcurrency, signal, reportProgress, precomputedPools }) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
@@ -1773,7 +2043,7 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
 
       const fastCount = Math.max(0, Number(normalized.auctionActivity.bidCount) || 0);
       const maxCount = Math.max(0, Number(normalized.auctionActivity.maxBidCount) || 0);
-      const pools = buildAuctionActivityPools(eligibleBidders, auctionItems, fastCount + maxCount);
+      const pools = precomputedPools || buildAuctionActivityPools(eligibleBidders, auctionItems, fastCount + maxCount);
       const activeBidders = pools.activeBidders.length ? pools.activeBidders : eligibleBidders;
       const hotItems = pools.hotItems.length ? pools.hotItems : auctionItems;
 
@@ -1806,10 +2076,28 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
       for (let i = 0; i < fastCount; i += 1) scheduleBid('fast');
       for (let i = 0; i < maxCount; i += 1) scheduleBid('max');
 
+      const totalBidSteps = [...bucketsByItem.values()].reduce((sum, b) => sum + b.length, 0);
+      let completedBidSteps = 0;
+      if (totalBidSteps > 0) reportProgress?.('bids', 0, totalBidSteps);
+
+      // Pre-authenticate all unique scheduled bidders in parallel so hot-item bid
+      // chains don't stall waiting for login-as-bidder round trips mid-sequence.
+      const scheduledBidderIds = [...new Set(
+        [...bucketsByItem.values()].flat().map((step) => step.bidder.id),
+      )];
+      await mapWithConcurrency(scheduledBidderIds, activityConcurrency, (id) => {
+        throwIfAborted(signal);
+        return bidderPool.get(id).catch((err) => {
+          if (err?.cancelled || err?.name === 'AbortError' || signal?.aborted) throw err;
+          return undefined;
+        });
+      });
+
       const bucketResults = await mapWithConcurrency([...bucketsByItem.values()], activityConcurrency, async (bucket) => {
         const bucketApplied = [];
         const bucketWarnings = [];
         for (const step of bucket) {
+          throwIfAborted(signal);
           try {
             const { requester, csrfToken, xsrfToken } = await bidderPool.get(step.bidder.id);
             const bidResp = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/auction/bids/${step.item.id}`, {
@@ -1817,6 +2105,7 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
                 ? { type: 'max_bid', amount: step.amount, max_amount: step.maxAmount }
                 : { type: 'fast_bid', amount: step.amount },
               headers: bidappJsonHeaders(csrfToken, xsrfToken),
+              signal,
             });
             if (bidResp.status >= 400) {
               throw new Error(String(bidResp.body || `HTTP ${bidResp.status}`).slice(0, 300));
@@ -1831,6 +2120,7 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
               maxAmount: step.maxAmount,
             });
           } catch (error) {
+            if (error?.cancelled || error?.name === 'AbortError' || signal?.aborted) throw error;
             bucketWarnings.push({
               section: 'auctionActivity',
               bidder: buildBidderDisplayName(step.bidder),
@@ -1838,6 +2128,9 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
               message: `Bid failed: ${error.message}`,
             });
             bidderPool.discard(step.bidder.id);
+          } finally {
+            completedBidSteps += 1;
+            reportProgress?.('bids', completedBidSteps, totalBidSteps);
           }
         }
         return { bucketApplied, bucketWarnings };
@@ -1850,27 +2143,31 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
       return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, biddingBidderIds };
 }
 
-// 3. Donation activity (concurrent)
-async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBidders, donationItems, bidderPool, activityConcurrency }) {
+// 3. Donation activity (concurrent; reuses auction activeBidders to avoid duplicate login-as-bidder round trips)
+async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBidders, preferredDonationBidders, donationItems, bidderPool, activityConcurrency, signal, reportProgress }) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
+      const donatingBidderIds = new Set();
 
       if (!normalized.donationActivity?.enabled) {
-        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
+        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, donatingBidderIds };
       }
       if (eligibleBidders.length === 0) {
         localSkipped.push({ section: 'donationActivity', reason: 'no bidders available for impersonation' });
-        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
+        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, donatingBidderIds };
       }
       if (donationItems.length === 0) {
         localSkipped.push({ section: 'donationActivity', reason: 'no donation items were created' });
-        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
+        return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, donatingBidderIds };
       }
 
+      const donorPool = (Array.isArray(preferredDonationBidders) && preferredDonationBidders.length > 0)
+        ? preferredDonationBidders
+        : eligibleBidders;
       const donationCount = Math.max(0, Number(normalized.donationActivity.donationCount) || 0);
       const donationTasks = Array.from({ length: donationCount }, (_, idx) => ({
-        bidder: eligibleBidders[idx % eligibleBidders.length],
+        bidder: donorPool[idx % donorPool.length],
         item: donationItems[idx % donationItems.length],
         amount: randomIntInclusive(
           Math.max(1, Number(normalized.donationActivity.amountMin) || 1),
@@ -1879,7 +2176,21 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
         isAnonymous: Math.random() * 100 < (Number(normalized.donationActivity.anonymousRate) || 0),
       }));
 
+      let completedDonations = 0;
+      if (donationTasks.length > 0) reportProgress?.('donations', 0, donationTasks.length);
+
+      // Pre-authenticate unique donating bidders in parallel (shares cached sessions with auction pool).
+      const uniqueDonorIds = [...new Set(donationTasks.map((task) => task.bidder.id))];
+      await mapWithConcurrency(uniqueDonorIds, activityConcurrency, (id) => {
+        throwIfAborted(signal);
+        return bidderPool.get(id).catch((err) => {
+          if (err?.cancelled || err?.name === 'AbortError' || signal?.aborted) throw err;
+          return undefined;
+        });
+      });
+
       const donResults = await mapWithConcurrency(donationTasks, activityConcurrency, async (task) => {
+        throwIfAborted(signal);
         try {
           const { requester, csrfToken, xsrfToken } = await bidderPool.get(task.bidder.id);
           const r = await requester.request('POST', `${base}/app/public/bidapp/${eventSlug}/donate/${task.item.id}`, {
@@ -1892,10 +2203,12 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
               notes: '',
             },
             headers: bidappJsonHeaders(csrfToken, xsrfToken),
+            signal,
           });
           if (r.status >= 400) {
             throw new Error(String(r.body || `HTTP ${r.status}`).slice(0, 300));
           }
+          donatingBidderIds.add(String(task.bidder.id));
           return {
             applied: {
               section: 'donationActivity',
@@ -1906,6 +2219,7 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
             },
           };
         } catch (error) {
+          if (error?.cancelled || error?.name === 'AbortError' || signal?.aborted) throw error;
           bidderPool.discard(task.bidder.id);
           return {
             warning: {
@@ -1915,6 +2229,9 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
               message: `Donation failed: ${error.message}`,
             },
           };
+        } finally {
+          completedDonations += 1;
+          reportProgress?.('donations', completedDonations, donationTasks.length);
         }
       });
 
@@ -1922,11 +2239,11 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
         if (dr?.applied) localApplied.push(dr.applied);
         if (dr?.warning) localWarnings.push(dr.warning);
       }
-      return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
+      return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, donatingBidderIds };
 }
 
-// 4. Butler checkouts (pure HTTP; runs after auctionActivity and prioritizes bidders who actually bid)
-async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidders }, biddingBidderIds) {
+// 4. Butler checkouts (pure HTTP; runs after auction & donation activity and scans only bidders who bid or donated)
+async function runHttpButlerCheckouts({ entry, session, base, eventId, normalized, eligibleBidders, signal, reportProgress }, biddingBidderIds, donatingBidderIds) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
@@ -1934,6 +2251,7 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
       if (!normalized.butlerCheckouts?.enabled) {
         return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
       }
+      throwIfAborted(signal);
 
       const perTypeEntries = Object.entries(normalized.butlerCheckouts.perType || {}).filter(([, count]) => Number(count) > 0);
       if (eligibleBidders.length === 0) {
@@ -1945,12 +2263,20 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
         return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
       }
 
+      const cachedTypes = entry?.customPaymentTypesByEvent?.get(String(eventId)) || null;
+      const allTypesCached = Boolean(cachedTypes && perTypeEntries.every(([name]) => cachedTypes.has(String(name).toLowerCase())));
+      const cachedCsrf = entry?.butlerCsrfByEvent?.get(String(eventId)) || '';
+
       const [asPage, butlerPage] = await Promise.all([
-        session.request('GET', `${base}/admin/auction_settings.php?expand=payments`),
-        session.request('GET', `${base}/butler/event-utilities.php`),
+        allTypesCached ? Promise.resolve(null) : session.request('GET', `${base}/admin/auction_settings.php?expand=payments`, { signal }),
+        cachedCsrf ? Promise.resolve(null) : session.request('GET', `${base}/butler/event-utilities.php`, { signal }),
       ]);
-      const typeIds = scrapeCustomPaymentTypeRows(asPage.body);
-      const csrfToken = scrapeCsrfMeta(butlerPage.body);
+      const typeIds = allTypesCached ? cachedTypes : scrapeCustomPaymentTypeRows(asPage.body);
+      const csrfToken = cachedCsrf || scrapeCsrfMeta(butlerPage.body);
+      if (csrfToken && entry) {
+        if (!entry.butlerCsrfByEvent) entry.butlerCsrfByEvent = new Map();
+        entry.butlerCsrfByEvent.set(String(eventId), csrfToken);
+      }
       if (!csrfToken) {
         localWarnings.push({ section: 'butlerCheckouts', message: 'setup failed: could not read Butler CSRF token' });
         localSkipped.push({ section: 'butlerCheckouts', reason: 'setup failed (see warnings)' });
@@ -1964,26 +2290,77 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
         return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
       }
 
-      const queue = [
-        ...eligibleBidders.filter((b) => biddingBidderIds?.has(String(b.id))),
-        ...eligibleBidders.filter((b) => !biddingBidderIds?.has(String(b.id))),
-      ];
-      for (const planEntry of plan) {
-        let done = false;
-        while (queue.length && !done) {
-          const bidder = queue.shift();
-          try {
-            const sumResp = await session.request('POST', `${base}/ajax/butler/event-utilities.php`, {
-              form: { action: 'get-bidder-by-id', csrf: csrfToken, bidder_id: String(bidder.id) },
-              headers: { 'X-Requested-With': 'XMLHttpRequest' },
-            });
-            const sumBody = parseJsonSafe(sumResp.body);
-            const winning = sumBody?.bidder?.winning || {};
-            const hasWinning = ((winning.before_closing?.length || 0) + (winning.after_closing?.length || 0)) > 0;
-            if (!hasWinning || sumBody?.bidder?.checkout_queue_exists) continue;
+      const hasActiveSeededActivity = Boolean(
+        (biddingBidderIds && biddingBidderIds.size > 0)
+        || (donatingBidderIds && donatingBidderIds.size > 0),
+      );
+      const seenIds = new Set();
+      const pushUnique = (list, target) => {
+        for (const b of list) {
+          const id = String(b.id);
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          target.push(b);
+        }
+      };
+      const queue = [];
+      pushUnique(eligibleBidders.filter((b) => biddingBidderIds?.has(String(b.id))), queue);
+      pushUnique(eligibleBidders.filter((b) => donatingBidderIds?.has(String(b.id))), queue);
+      // On a brand-new event where bids/donations ran, only those active bidders can
+      // have unpaid winning items — skip serially polling 60+ untouched bidders.
+      if (!hasActiveSeededActivity) {
+        pushUnique(eligibleBidders, queue);
+      }
 
+      let completedButler = 0;
+      reportProgress?.('butler', 0, plan.length);
+
+      // Probe candidates in parallel batches sized to remaining checkouts needed
+      // so we don't over-probe when early bidders already have unpaid wins.
+      const verifiedWinners = [];
+      const refillWinners = async (needed) => {
+        while (verifiedWinners.length < needed && queue.length > 0) {
+          throwIfAborted(signal);
+          const deficit = Math.max(1, needed - verifiedWinners.length);
+          const batchSize = Math.min(queue.length, Math.min(BUTLER_PROBE_CONCURRENCY, deficit));
+          const batch = queue.splice(0, batchSize);
+          const probed = await mapWithConcurrency(batch, BUTLER_PROBE_CONCURRENCY, async (bidder) => {
+            throwIfAborted(signal);
+            try {
+              const sumResp = await session.request('POST', `${base}/ajax/butler/event-utilities.php`, {
+                form: { action: 'get-bidder-by-id', csrf: csrfToken, bidder_id: String(bidder.id) },
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                signal,
+              });
+              const sumBody = parseJsonSafe(sumResp.body);
+              const winning = sumBody?.bidder?.winning || {};
+              const hasWinning = ((winning.before_closing?.length || 0) + (winning.after_closing?.length || 0)) > 0;
+              return (hasWinning && !sumBody?.bidder?.checkout_queue_exists) ? bidder : null;
+            } catch (err) {
+              if (err?.cancelled || err?.name === 'AbortError' || signal?.aborted) throw err;
+              return null;
+            }
+          });
+          for (const winner of probed) {
+            if (winner) verifiedWinners.push(winner);
+          }
+        }
+      };
+
+      for (let planIdx = 0; planIdx < plan.length; planIdx += 1) {
+        const planEntry = plan[planIdx];
+        const remainingPlan = plan.length - planIdx;
+        await refillWinners(remainingPlan);
+        let done = false;
+        while ((verifiedWinners.length > 0 || queue.length > 0) && !done) {
+          if (verifiedWinners.length === 0) await refillWinners(remainingPlan);
+          if (verifiedWinners.length === 0) break;
+          const bidder = verifiedWinners.shift();
+          throwIfAborted(signal);
+          try {
             const pageResp = await session.request('POST', `${base}/butler/checkout.php`, {
               form: { csrf: csrfToken, 'bidder-id': String(bidder.id), loc: 'butler' },
+              signal,
             });
             const scraped = scrapeButlerCheckoutHtml(pageResp.body);
             if (scraped.queued || !scraped.rows.length) continue;
@@ -1997,6 +2374,7 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
             const coResp = await session.request('POST', `${base}/ajax/butler/checkout.php`, {
               form: postData,
               headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrfToken },
+              signal,
             });
             const coBody = parseJsonSafe(coResp.body);
             if (coResp.status < 400 && coBody?.success) {
@@ -2016,6 +2394,7 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
               });
             }
           } catch (error) {
+            if (error?.cancelled || error?.name === 'AbortError' || signal?.aborted) throw error;
             localWarnings.push({
               section: 'butlerCheckouts',
               bidder: buildBidderDisplayName(bidder),
@@ -2024,6 +2403,8 @@ async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidde
             });
           }
         }
+        completedButler += 1;
+        reportProgress?.('butler', completedButler, plan.length);
         if (!done) {
           localWarnings.push({
             section: 'butlerCheckouts',
@@ -2042,7 +2423,11 @@ async function httpApplyPostCreateActivity(payload, {
   sessionPool,
   sessionDir,
   purchaseConcurrency = TICKET_PURCHASE_HTTP_CONCURRENCY,
+  cardConcurrency = CREDIT_CARD_HTTP_CONCURRENCY,
   activityConcurrency = POST_CREATE_ACTIVITY_CONCURRENCY,
+  onDeferredCreditCards,
+  onProgress,
+  signal,
 } = {}) {
   const normalized = payload.postCreateActivity || {};
   if (normalized.enabled === false) {
@@ -2054,18 +2439,72 @@ async function httpApplyPostCreateActivity(payload, {
     };
   }
 
+  throwIfAborted(signal);
+  const pcaStartedAt = Date.now();
+  loadPersistedRecaptchaHosts(sessionDir);
   const base = String(payload.baseUrl).replace(/\/$/, '');
   const eventId = String(payload.eventId);
   const eventSlug = String(payload.eventSlug);
+
+  const progressCounts = {
+    tickets: { done: 0, total: 0 },
+    bids: { done: 0, total: 0 },
+    donations: { done: 0, total: 0 },
+    butler: { done: 0, total: 0 },
+  };
+  const reportProgress = (bucket, done, total) => {
+    if (typeof onProgress !== 'function') return;
+    if (progressCounts[bucket]) {
+      progressCounts[bucket] = { done: Math.max(0, done), total: Math.max(0, total) };
+    }
+    const parts = [];
+    let sumDone = 0;
+    let sumTotal = 0;
+    const labels = [
+      ['tickets', 'Tickets'],
+      ['bids', 'Bids'],
+      ['donations', 'Donations'],
+      ['butler', 'Butler'],
+    ];
+    for (const [key, label] of labels) {
+      const c = progressCounts[key];
+      if (c.total > 0) {
+        sumDone += Math.min(c.done, c.total);
+        sumTotal += c.total;
+        parts.push(`${label} ${Math.min(c.done, c.total)}/${c.total}`);
+      }
+    }
+    const ratio = sumTotal > 0 ? Math.min(1, sumDone / sumTotal) : 0;
+    try {
+      onProgress({
+        phase: 'activityHttp',
+        ratio,
+        label: parts.length ? parts.join(' · ') : 'Running post-create activity…',
+        counts: { ...progressCounts },
+      });
+    } catch (_) { /* listener errors must not break activity */ }
+  };
 
   return withAdminSession({
     fetchImpl, baseUrl: base, adminEmail: payload.adminEmail, adminPassword: payload.adminPassword,
     organizationId: payload.organizationId, allowlist, sessionPool, sessionDir,
   }, async (entry) => {
+    throwIfAborted(signal);
     const session = entry.session;
     await ensureActiveEvent(entry, eventId);
 
+    const eligibleBidders = (Array.isArray(payload.bidders) ? payload.bidders : []).filter((b) => Number(b?.id) > 0);
+    const auctionItems = filterPostCreateAuctionItems(payload.items, normalized.auctionActivity);
+    const donationItems = filterPostCreateDonationItems(payload.items);
+    const totalPlannedBids = normalized.auctionActivity?.enabled
+      ? Math.max(0, Number(normalized.auctionActivity.bidCount) || 0) + Math.max(0, Number(normalized.auctionActivity.maxBidCount) || 0)
+      : 0;
+    const precomputedPools = (normalized.auctionActivity?.enabled && eligibleBidders.length > 0 && auctionItems.length > 0)
+      ? buildAuctionActivityPools(eligibleBidders, auctionItems, totalPlannedBids)
+      : null;
+
     const ctx = {
+      entry,
       session,
       fetchImpl,
       allowlist,
@@ -2074,41 +2513,74 @@ async function httpApplyPostCreateActivity(payload, {
       eventSlug,
       payload,
       normalized,
-      eligibleBidders: (Array.isArray(payload.bidders) ? payload.bidders : []).filter((b) => Number(b?.id) > 0),
-      auctionItems: filterPostCreateAuctionItems(payload.items, normalized.auctionActivity),
-      donationItems: filterPostCreateDonationItems(payload.items),
-      bidderPool: createHttpBidderSessionPool({ fetchImpl, adminSession: session, base, eventSlug, allowlist }),
+      eligibleBidders,
+      preferredDonationBidders: precomputedPools?.activeBidders || eligibleBidders,
+      precomputedPools,
+      auctionItems,
+      donationItems,
+      bidderPool: createHttpBidderSessionPool({ fetchImpl, adminSession: session, base, eventSlug, allowlist, signal }),
       purchaseConcurrency,
+      cardConcurrency,
       activityConcurrency,
+      onDeferredCreditCards,
+      signal,
+      reportProgress,
+      sessionDir,
     };
 
-    // Run independent sections concurrently; butlerCheckouts starts as soon as auctionActivity finishes.
-    const [ticketOutcome, auctionAndButlerOutcome, donationOutcome] = await Promise.all([
+    // Run tickets, bids, and donations concurrently; Butler starts once both bids
+    // and donations finish so it has both biddingBidderIds and donatingBidderIds.
+    const timed = async (fn) => {
+      const t0 = Date.now();
+      const out = await fn();
+      return { out, sec: Number(((Date.now() - t0) / 1000).toFixed(1)) };
+    };
+    const [ticketOutcome, { auctionRes, donationRes, butlerRes, bidsSec, donationsSec, butlerSec }] = await Promise.all([
       runHttpTicketPurchases(ctx),
-      runHttpAuctionActivity(ctx).then(async (auctionRes) => {
-        const butlerRes = await runHttpButlerCheckouts(ctx, auctionRes.biddingBidderIds);
-        return { auctionRes, butlerRes };
+      Promise.all([
+        timed(() => runHttpAuctionActivity(ctx)),
+        timed(() => runHttpDonationActivity(ctx)),
+      ]).then(async ([aTimed, dTimed]) => {
+        const bTimed = await timed(() => runHttpButlerCheckouts(ctx, aTimed.out.biddingBidderIds, dTimed.out.donatingBidderIds));
+        return {
+          auctionRes: aTimed.out,
+          donationRes: dTimed.out,
+          butlerRes: bTimed.out,
+          bidsSec: aTimed.sec,
+          donationsSec: dTimed.sec,
+          butlerSec: bTimed.sec,
+        };
       }),
-      runHttpDonationActivity(ctx),
     ]);
+
+    const timings = {
+      totalSec: Number(((Date.now() - pcaStartedAt) / 1000).toFixed(1)),
+      ticketsSec: ticketOutcome.metrics?.ticketsSec ?? 0,
+      ccHandoffSec: ticketOutcome.metrics?.ccHandoffSec ?? null,
+      nonCardFallbackValidates: ticketOutcome.metrics?.nonCardFallbackValidates ?? 0,
+      bidsSec,
+      donationsSec,
+      butlerSec,
+      bidderLogins: ctx.bidderPool.getLoginCount(),
+    };
 
     const applied = [
       ...ticketOutcome.applied,
-      ...auctionAndButlerOutcome.auctionRes.applied,
-      ...donationOutcome.applied,
-      ...auctionAndButlerOutcome.butlerRes.applied,
+      ...auctionRes.applied,
+      ...donationRes.applied,
+      ...butlerRes.applied,
     ];
     const skipped = [
       ...ticketOutcome.skipped,
-      ...auctionAndButlerOutcome.auctionRes.skipped,
-      ...donationOutcome.skipped,
-      ...auctionAndButlerOutcome.butlerRes.skipped,
+      ...auctionRes.skipped,
+      ...donationRes.skipped,
+      ...butlerRes.skipped,
     ];
     const warnings = [
       ...ticketOutcome.warnings,
-      ...auctionAndButlerOutcome.auctionRes.warnings,
-      ...donationOutcome.warnings,
-      ...auctionAndButlerOutcome.butlerRes.warnings,
+      ...auctionRes.warnings,
+      ...donationRes.warnings,
+      ...butlerRes.warnings,
     ];
 
     if (!applied.length && !skipped.length && !ticketOutcome.browserRetryTicketPurchases) {
@@ -2123,6 +2595,7 @@ async function httpApplyPostCreateActivity(payload, {
         applied,
         skipped,
         warnings,
+        timings,
         ...(ticketOutcome.browserRetryTicketPurchases
           ? { browserRetryTicketPurchases: ticketOutcome.browserRetryTicketPurchases }
           : {}),
@@ -2149,4 +2622,5 @@ module.exports = {
   httpApplyPostCreateActivity,
   requestLoginAsBidderToken,
   stripePublishableKeyCache,
+  recaptchaGatedHosts,
 };

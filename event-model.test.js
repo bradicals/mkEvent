@@ -1492,3 +1492,64 @@ test('buildRecipe raises ticket availability automatically for programmatic runs
   const recipe = model.buildRecipe(config);
   assert.equal(recipe.ticketPages.pages[0].sponsors[0].availability, 33);
 });
+
+test('importRecipeConfig prunes stale ticket-page item bulk indexes against imported items', () => {
+  const imported = model.importRecipeConfig(model.DEFAULT_CONFIG, {
+    items: {
+      activeTab: 'bulk',
+      bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 20, liveCount: 20, donationCount: 20, quantityCount: 20 },
+      exact: { records: [] },
+    },
+    ticketPages: {
+      enabled: true,
+      preset: 'full',
+      pages: [{
+        ...model.DEFAULT_CONFIG.ticketPages.pages[0],
+        quantityItemBulkIndexes: [32, 33, 60, 61],
+        donationItemBulkIndexes: [10, 40, 41],
+      }],
+    },
+  });
+
+  assert.deepEqual(imported.ticketPages.pages[0].quantityItemBulkIndexes, [60, 61]);
+  assert.deepEqual(imported.ticketPages.pages[0].donationItemBulkIndexes, [40, 41]);
+});
+
+test('importPresetConfig switches to the saved org profile for the preset environment', () => {
+  let cfg = {
+    ...model.DEFAULT_CONFIG,
+    api: {
+      ...model.DEFAULT_CONFIG.api,
+      ...model.environmentPatch('stage'),
+      organizationId: '2159',
+      orgToken: 'stage-token',
+      profileLabel: 'Stage Org',
+    },
+  };
+  cfg = model.saveApiProfile(cfg);
+  cfg = {
+    ...cfg,
+    api: {
+      ...cfg.api,
+      ...model.environmentPatch('dev2'),
+      organizationId: '2716',
+      orgToken: 'dev2-token',
+      profileLabel: 'Dev2 Org',
+    },
+  };
+  cfg = model.saveApiProfile(cfg);
+  // Boot back on stage with stage credentials active.
+  const onStage = model.importLocalSettings(model.DEFAULT_CONFIG, model.exportLocalSettings(cfg));
+  assert.equal(onStage.api.env, 'stage');
+  assert.equal(onStage.api.organizationId, '2159');
+  assert.equal(onStage.api.orgToken, 'stage-token');
+
+  // Loading a preset saved from dev2 must switch BOTH env and the dev2 org profile.
+  const dev2Preset = model.exportPresetConfig(cfg, 'Dev2 Stocked');
+  const loaded = model.importPresetConfig(onStage, dev2Preset);
+  assert.equal(loaded.api.env, 'dev2');
+  assert.equal(loaded.api.baseUrl, 'https://cbodev2.com');
+  assert.equal(loaded.api.organizationId, '2716');
+  assert.equal(loaded.api.orgToken, 'dev2-token');
+  assert.equal(loaded.api.selectedProfileId, 'dev2::2716');
+});

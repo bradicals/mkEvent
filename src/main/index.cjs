@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, screen, ipcMain, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, dialog, screen, ipcMain, safeStorage, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { startProxy, stopProxy, getProxyState } = require('./proxy-manager.cjs');
@@ -49,6 +49,26 @@ ipcMain.on('secure-settings:save', (event, json) => {
 // Custom titlebar (frameless window): the renderer draws its own
 // minimize/maximize/close buttons and drives them over IPC.
 
+function themeFile() {
+  return path.join(app.getPath('userData'), 'theme.txt');
+}
+
+function readSavedTheme() {
+  try {
+    const value = fs.readFileSync(themeFile(), 'utf8').trim();
+    return value === 'dark' ? 'dark' : 'light';
+  } catch (_) {
+    return 'light';
+  }
+}
+
+ipcMain.on('window:set-theme', (_event, theme) => {
+  try {
+    const clean = theme === 'dark' ? 'dark' : 'light';
+    fs.writeFileSync(themeFile(), clean, 'utf8');
+  } catch (_) { /* best-effort persistence */ }
+});
+
 ipcMain.on('window:minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
 ipcMain.on('window:maximize-toggle', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -81,14 +101,16 @@ function createWindow() {
   const width = Math.min(1480, workArea.width);
   const height = Math.min(980, workArea.height);
 
+  const savedTheme = readSavedTheme();
   const window = new BrowserWindow({
     width,
     height,
+    show: false,
     frame: false,
     minWidth: 760,
     minHeight: 560,
     resizable: true,
-    backgroundColor: '#f6f8fb',
+    backgroundColor: savedTheme === 'dark' ? '#0c2137' : '#f6f8fb',
     title: 'mkEvent',
     webPreferences: {
       preload: preloadPath,
@@ -98,7 +120,30 @@ function createWindow() {
     },
   });
 
+  // Reveal only once the first frame is painted so dark mode never flashes white.
+  let shown = false;
+  const revealWindow = () => {
+    if (shown || window.isDestroyed()) return;
+    shown = true;
+    window.show();
+  };
+  window.once('ready-to-show', revealWindow);
+  const showFallbackTimer = setTimeout(revealWindow, 2000);
+  if (typeof showFallbackTimer.unref === 'function') showFallbackTimer.unref();
+
   window.loadURL(getRendererEntry());
+
+  // Open external HTTP(S) links (Admin/Public event URLs) in the system browser
+  // rather than spawning a bare Electron child window.
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url).catch(() => {});
+      }
+    } catch (_) { /* ignore invalid URLs */ }
+    return { action: 'deny' };
+  });
 
   window.on('maximize', () => window.webContents.send('window:maximized', true));
   window.on('unmaximize', () => window.webContents.send('window:maximized', false));

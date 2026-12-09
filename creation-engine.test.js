@@ -434,7 +434,7 @@ test('createEvent orchestrator runs mixed bulk + exact pipeline', async () => {
   const result = await engine.createEvent(config, recipe, callbacks);
 
   assert.equal(result.eventId, 'evt-full');
-  assert.ok(result.adminUrl.includes('/events/'));
+  assert.ok(result.adminUrl.includes('/app/public/admin/'));
   assert.ok(result.publicUrl.includes('.cbodev2.com'));
 
   const messages = logs.map((l) => l.msg);
@@ -1287,4 +1287,56 @@ test('createEvent captures 2FA session in headed browser then retries HTTP creat
   assert.equal(capturedSessionPayload?.headed, true, 'should launch headed browser for 2FA');
   assert.equal(browserCreateCalled, false, 'should not run full browser create-event after 2FA session is saved');
   assert.equal(apiCreateProbed, false, 'should skip V4 API event-create probe');
+});
+
+test('createEvent emits monotonic weighted progress with phase labels through post-create activity', async () => {
+  model.httpCreateEvent = async () => ({ ok: true, eventId: '8006', eventSlug: 'prog', adminUrl: 'https://cbodev2.com/events/prog' });
+  model.httpApplyPostCreateActivity = async () => ({
+    ok: true,
+    postCreateActivity: {
+      applied: [{ section: 'ticketPurchase' }],
+      skipped: [],
+      warnings: [],
+      browserRetryTicketPurchases: {
+        count: 1,
+        donationCount: 0,
+        formName: 'tix',
+        publicUrl: 'https://cbodev2.com/app/public/bidapp/prog/tickets/tix',
+        requiresInteractiveRecaptcha: true,
+        ordinals: [{ purchaseIndex: 0, addDonation: false }],
+      },
+    },
+  });
+  model.browserFallbackApplyPostCreateActivity = async () => ({
+    ok: true,
+    postCreateActivity: { applied: [{ section: 'ticketPurchase' }], skipped: [], warnings: [] },
+  });
+
+  const updates = [];
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'Progress Run', slug: 'prog', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, paymentMix: { check: 1, credit_card: 1 } },
+      auctionActivity: { enabled: false },
+      donationActivity: { enabled: false },
+      butlerCheckouts: { enabled: false },
+    },
+  };
+  await engine.createEvent(config, model.buildRecipe(config), {
+    onLog() {},
+    onProgress(pct, phase) { updates.push({ pct, phase }); },
+  });
+
+  assert.ok(updates.length >= 6, `expected granular phase updates, got ${updates.length}`);
+  for (let i = 1; i < updates.length; i += 1) {
+    assert.ok(updates[i].pct >= updates[i - 1].pct, 'progress must be monotonically non-decreasing');
+  }
+  assert.equal(updates[updates.length - 1].pct, 100);
+  assert.ok(updates.some((u) => /post-create/i.test(u.phase || '')), 'should emit post-create phase label');
+  assert.ok(updates.some((u) => /credit-card/i.test(u.phase || '')), 'should emit browser CC phase label');
 });

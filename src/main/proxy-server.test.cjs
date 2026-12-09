@@ -412,3 +412,68 @@ test('POST /fallback/capture-session dispatches to runBrowserFallback without re
     assert.strictEqual(captured.action, 'capture-session');
   });
 });
+
+test('POST /fallback/cancel invokes cancelRun and GET /fallback/events streams SSE progress', async () => {
+  let cancelledId = null;
+  let unsubscribed = false;
+  const subscribeRunProgress = (runId, listener) => {
+    listener({ phase: 'activityHttp', ratio: 0.5, label: `Tickets 5/10 (${runId})` });
+    return () => { unsubscribed = true; };
+  };
+  const cancelRun = (runId) => { cancelledId = runId; return true; };
+
+  await withProxy({ subscribeRunProgress, cancelRun }, async (proxyBase) => {
+    const cancelRes = await fetch(`${proxyBase}/fallback/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId: 'run-42' }),
+    });
+    const cancelJson = await cancelRes.json();
+    assert.strictEqual(cancelRes.status, 200);
+    assert.strictEqual(cancelJson.ok, true);
+    assert.strictEqual(cancelJson.cancelled, true);
+    assert.strictEqual(cancelledId, 'run-42');
+
+    const controller = new AbortController();
+    const sseRes = await fetch(`${proxyBase}/fallback/events?runId=run-42`, { signal: controller.signal });
+    assert.strictEqual(sseRes.status, 200);
+    assert.ok(String(sseRes.headers.get('content-type') || '').includes('text/event-stream'));
+    const reader = sseRes.body.getReader();
+    let collected = '';
+    const dec = new TextDecoder();
+    while (!collected.includes('Tickets 5/10 (run-42)')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      collected += dec.decode(value, { stream: true });
+    }
+    await reader.cancel().catch(() => {});
+    controller.abort();
+    assert.ok(collected.includes('data: '));
+    assert.ok(collected.includes('Tickets 5/10 (run-42)'));
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(unsubscribed, true);
+});
+
+test('POST /fallback/post-create-activity-http maps cancelled error to HTTP 499', async () => {
+  const stub = async () => {
+    const err = new Error('Run cancelled by user');
+    err.cancelled = true;
+    err.code = 'run_cancelled';
+    throw err;
+  };
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const res = await fetch(`${proxyBase}/fallback/post-create-activity-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2716',
+        adminEmail: 'a', adminPassword: 'p', eventId: '1', eventSlug: 'ev',
+      }),
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 499);
+    assert.strictEqual(json.cancelled, true);
+    assert.strictEqual(json.error, 'run_cancelled');
+  });
+});

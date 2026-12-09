@@ -145,6 +145,8 @@ function createProxyServer(options = {}) {
   const allowlist = new Set([...TRUSTED_CLICKBID_HOSTS, ...(options.allowlist || [])]);
   const runBrowserFallback = options.runBrowserFallback;
   const runHttpAdmin = options.runHttpAdmin;
+  const subscribeRunProgress = options.subscribeRunProgress;
+  const cancelRun = options.cancelRun;
   const logPath = options.logPath || null;
   const log = options.logger || (() => {});
 
@@ -171,12 +173,47 @@ function createProxyServer(options = {}) {
           sendJson(res, 200, { logPath, returned: lines.length, lines });
           return;
         }
-        sendProxyError(res, 404, 'Only GET /health and /debug/logs are supported');
+        if (getPath === '/fallback/events') {
+          let runId = '';
+          try {
+            runId = new URL(req.url, 'http://127.0.0.1').searchParams.get('runId') || '';
+          } catch (_) { runId = ''; }
+          if (!runId) { sendFallbackError(res, 400, 'Missing runId query parameter'); return; }
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.write(': connected\n\n');
+          const unsubscribe = typeof subscribeRunProgress === 'function'
+            ? subscribeRunProgress(runId, (evt) => {
+              if (!res.writableEnded) {
+                try { res.write(`data: ${JSON.stringify(evt)}\n\n`); } catch (_) { /* socket closed */ }
+              }
+            })
+            : () => {};
+          const heartbeat = setInterval(() => {
+            if (!res.writableEnded) {
+              try { res.write(': ping\n\n'); } catch (_) { /* socket closed */ }
+            }
+          }, 15000);
+          if (typeof heartbeat.unref === 'function') heartbeat.unref();
+          const cleanup = () => {
+            clearInterval(heartbeat);
+            try { unsubscribe(); } catch (_) { /* ignore */ }
+          };
+          req.on('close', cleanup);
+          res.on('close', cleanup);
+          return;
+        }
+        sendProxyError(res, 404, 'Only GET /health, /debug/logs, and /fallback/events are supported');
         return;
       }
       if (req.method !== 'POST') { sendProxyError(res, 404, 'Only /proxy and /fallback/* are supported'); return; }
 
       const action = req.url && req.url.startsWith('/fallback/') ? req.url.slice('/fallback/'.length) : null;
+      const isCancel = action === 'cancel';
       const isFallback = Boolean(action && FALLBACK_REQUIRED[action]);
 
       const raw = await readBody(req);
@@ -184,8 +221,17 @@ function createProxyServer(options = {}) {
       try {
         body = JSON.parse(raw);
       } catch (_) {
-        if (isFallback) sendFallbackError(res, 400, 'Invalid JSON body');
+        if (isFallback || isCancel) sendFallbackError(res, 400, 'Invalid JSON body');
         else sendProxyError(res, 400, 'Invalid JSON body');
+        return;
+      }
+
+      if (isCancel) {
+        const runId = String(body?.runId || '').trim();
+        if (!runId) { sendFallbackError(res, 400, 'Missing runId'); return; }
+        const cancelled = typeof cancelRun === 'function' ? Boolean(cancelRun(runId)) : false;
+        log('fallback_cancel', { runId, cancelled });
+        sendJson(res, 200, { ok: true, runId, cancelled });
         return;
       }
 
@@ -212,9 +258,11 @@ function createProxyServer(options = {}) {
             const result = await runHttpAdmin(action, body, allowlist);
             sendJson(res, 200, result);
           } catch (err) {
+            const cancelled = Boolean(err && (err.cancelled || err.code === 'run_cancelled' || err.name === 'AbortError'));
             log('http_admin_error', {
               action,
               message: (err && err.message) || 'http admin failed',
+              ...(cancelled ? { cancelled: true } : {}),
               ...(err && err.requires2FA ? { requires2FA: true } : {}),
               ...(err && err.eventLikelyCreated ? { eventLikelyCreated: true } : {}),
             });
@@ -223,11 +271,12 @@ function createProxyServer(options = {}) {
             const extra = {};
             if (err && err.eventLikelyCreated) extra.eventLikelyCreated = true;
             if (err && err.requires2FA) extra.requires2FA = true;
+            if (cancelled) extra.cancelled = true;
             sendFallbackError(
               res,
-              502,
-              (err && err.message) || 'http admin failed',
-              'http_admin_error',
+              cancelled ? 499 : 502,
+              (err && err.message) || (cancelled ? 'Run cancelled' : 'http admin failed'),
+              cancelled ? 'run_cancelled' : 'http_admin_error',
               Object.keys(extra).length ? extra : undefined,
             );
           }
@@ -238,8 +287,15 @@ function createProxyServer(options = {}) {
           const result = await runBrowserFallback({ ...body, action }, allowlist);
           sendJson(res, 200, result);
         } catch (err) {
+          const cancelled = Boolean(err && (err.cancelled || err.code === 'run_cancelled' || err.name === 'AbortError'));
           const timedOut = err && err.code === 'timeout';
-          sendFallbackError(res, timedOut ? 504 : 502, (err && err.message) || 'browser fallback failed', timedOut ? 'browser_fallback_timeout' : 'browser_fallback_error');
+          sendFallbackError(
+            res,
+            cancelled ? 499 : (timedOut ? 504 : 502),
+            (err && err.message) || (cancelled ? 'Run cancelled' : 'browser fallback failed'),
+            cancelled ? 'run_cancelled' : (timedOut ? 'browser_fallback_timeout' : 'browser_fallback_error'),
+            cancelled ? { cancelled: true } : undefined,
+          );
         }
         return;
       }

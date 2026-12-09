@@ -130,6 +130,25 @@ function savePresetLibrary(presets) {
   }
 }
 
+const RECENT_EVENTS_STORAGE_KEY = 'mkEvent.recentEvents.v1';
+const MAX_RECENT_EVENTS = 20;
+
+function loadRecentEvents() {
+  try {
+    const raw = window.localStorage?.getItem(RECENT_EVENTS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_EVENTS) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveRecentEvents(items) {
+  try {
+    window.localStorage?.setItem(RECENT_EVENTS_STORAGE_KEY, JSON.stringify((items || []).slice(0, MAX_RECENT_EVENTS)));
+  } catch (_) { /* ignore */ }
+}
+
 function useConfig() {
   const [cfg, setCfgRaw] = useState(() => EVENT_MODEL.raiseTicketAvailabilityForPurchases(loadInitialConfig()));
   // Every config change passes through here, so a ticket or sponsorship limit that the seeded
@@ -137,7 +156,13 @@ function useConfig() {
   // an Availability field mid-typing, where a raise would move the number under the cursor; that
   // field raises when it loses focus instead.
   const setCfg = (update, { raiseTicketLimits = true } = {}) => setCfgRaw((current) => {
-    const next = typeof update === 'function' ? update(current) : update;
+    let next = typeof update === 'function' ? update(current) : update;
+    if (next.items !== current.items && typeof EVENT_MODEL.pruneTicketPagesForItems === 'function') {
+      const pruned = EVENT_MODEL.pruneTicketPagesForItems(next.ticketPages, next.items);
+      if (pruned.drops.length > 0) {
+        next = { ...next, ticketPages: pruned.ticketPages };
+      }
+    }
     if (!raiseTicketLimits) return next;
     // Only re-normalize ticket limits when ticket pages or activity actually changed (not on every unrelated keystroke).
     if (next.ticketPages === current.ticketPages && next.postCreateActivity === current.postCreateActivity) {
@@ -146,12 +171,37 @@ function useConfig() {
     return EVENT_MODEL.raiseTicketAvailabilityForPurchases(next);
   });
 
-  // Save whenever api settings change
-  useEffect(() => saveLocalSettings(cfg), [cfg.api]);
+  // Debounce saves so typing in Settings/API fields doesn't trigger synchronous
+  // IPC + DPAPI encryption + disk rename on every single keystroke.
+  const latestCfgRef = useRef(cfg);
+  latestCfgRef.current = cfg;
+  const saveTimerRef = useRef(null);
+  const flushSave = (targetCfg) => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveLocalSettings(targetCfg || latestCfgRef.current);
+  };
+  useEffect(() => {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      saveLocalSettings(latestCfgRef.current);
+    }, 250);
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, [cfg.api]);
+  useEffect(() => {
+    const onBeforeUnload = () => flushSave(latestCfgRef.current);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   const switchEnv = (newEnv) => {
     setCfg(current => {
-      saveLocalSettings(current);
+      flushSave(current);
       const nextBase = {
         ...current,
         api: {
@@ -218,7 +268,15 @@ function TitleBar() {
   );
 }
 
-function AppTop({ cfg, onOpenSettings }) {
+function hostLabelFromUrl(baseUrl) {
+  try {
+    return new URL(String(baseUrl || '')).hostname || 'cbo.bid';
+  } catch (_) {
+    return 'cbo.bid';
+  }
+}
+
+function AppTop({ cfg, recentCount, onOpenHistory, onOpenSettings }) {
   const apiConnected = Boolean(cfg.api.orgToken && cfg.api.organizationId);
   return (
     <div className="app-top">
@@ -228,12 +286,27 @@ function AppTop({ cfg, onOpenSettings }) {
         <span className="product">mkEvent <span>· QA event creator · v{__APP_VERSION__}</span></span>
       </div>
       <div className="app-top-right">
-        <button className={`api-pill ${apiConnected ? 'connected' : ''}`}>
+        <button
+          type="button"
+          className={`api-pill ${apiConnected ? 'connected' : ''}`}
+          onClick={onOpenSettings}
+          title="Open connection settings (Ctrl+,)"
+        >
           <span className="dot"></span>
           {apiConnected ? `${cfg.api.env} API ready` : 'API settings needed'}
         </button>
-        <button className="btn btn-ghost btn-sm"><i className="fa-regular fa-circle-question"></i> Docs</button>
-        <button className="btn btn-ghost btn-sm" onClick={onOpenSettings} title="Settings" aria-label="Settings"><i className="fa-solid fa-gear"></i></button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm history-trigger"
+          onClick={onOpenHistory}
+          title="Recent created events"
+          aria-label="Recent created events"
+        >
+          <i className="fa-solid fa-clock-rotate-left"></i>
+          {recentCount > 0 && <span className="history-badge">{recentCount}</span>}
+        </button>
+        {/* Docs button hidden until documentation is ready */}
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings} title="Settings (Ctrl+,)" aria-label="Settings"><i className="fa-solid fa-gear"></i></button>
       </div>
     </div>
   );
@@ -349,12 +422,14 @@ function PresetNameModal({ initialName, onSave, onCancel }) {
 
 function StepRail({ cfg, slugCheck, step, onJump }) {
   const ready = WIZARD.readyCount(cfg, slugCheck);
-  const pct = (step / (WIZARD.STEPS.length - 1)) * 100;
+  const pct = (ready / WIZARD.STEPS.length) * 100;
   return (
     <aside className="wiz-rail">
       <div className="wiz-rail-head">
         <div className="wiz-eyebrow">Progress</div>
-        <div className="wiz-progress"><div className="bar" style={{ width: `${pct}%` }} /></div>
+        <div className="wiz-progress" role="progressbar" aria-valuemin={0} aria-valuemax={WIZARD.STEPS.length} aria-valuenow={ready}>
+          <div className={`bar ${ready === WIZARD.STEPS.length ? 'is-complete' : ''}`} style={{ width: `${pct}%` }} />
+        </div>
         <div className="wiz-progress-label">{ready} of {WIZARD.STEPS.length} steps ready</div>
       </div>
       <nav className="wiz-rail-items">
@@ -456,16 +531,56 @@ function ConnectStep({ cfg, set, switchEnv, onQuickStart, activeQuickStart, onTe
   );
 }
 
-function ReviewStep({ summary, cfg }) {
+function summarizeAuctionSettingsRow(asCfg) {
+  if (!asCfg || asCfg.enabled === false) return 'Off';
+  const parts = [];
+  if (asCfg.useExistingMerchantAccount) parts.push('Merchant account');
+  if (asCfg.maxBidding) parts.push('Max bidding');
+  const customTypes = Array.isArray(asCfg.customPaymentTypes) ? asCfg.customPaymentTypes.filter(Boolean) : [];
+  if (customTypes.length) parts.push(`${customTypes.length} custom payment type${customTypes.length === 1 ? '' : 's'}`);
+  return parts.length ? parts.join(' · ') : 'Enabled (ClickBid defaults)';
+}
+
+function summarizePostCreateRow(pca) {
+  if (!pca || !pca.enabled) return 'Off';
+  const parts = [];
+  const tp = pca.ticketPurchases;
+  if (tp && tp.enabled !== false && (Number(tp.purchaseCount) || 0) > 0) {
+    const cc = Number(tp.paymentMix?.credit_card) || 0;
+    parts.push(`${tp.purchaseCount} ticket${tp.purchaseCount === 1 ? '' : 's'}${cc > 0 ? ` (${cc} CC)` : ''}`);
+  }
+  const au = pca.auctionActivity;
+  if (au?.enabled) {
+    const totalBids = (Number(au.bidCount) || 0) + (Number(au.maxBidCount) || 0);
+    if (totalBids > 0) parts.push(`${totalBids} bid${totalBids === 1 ? '' : 's'}`);
+  }
+  const dn = pca.donationActivity;
+  if (dn?.enabled && (Number(dn.donationCount) || 0) > 0) {
+    parts.push(`${dn.donationCount} donation${dn.donationCount === 1 ? '' : 's'}`);
+  }
+  const bc = pca.butlerCheckouts;
+  if (bc?.enabled) {
+    const totalButler = Object.values(bc.perType || {}).reduce((sum, n) => sum + Math.max(0, Number(n) || 0), 0);
+    if (totalButler > 0) parts.push(`${totalButler} Butler checkout${totalButler === 1 ? '' : 's'}`);
+  }
+  return parts.length ? parts.join(' · ') : 'Enabled (no activity counts)';
+}
+
+function ReviewStep({ summary, cfg, onJumpStep }) {
+  const hostLabel = hostLabelFromUrl(cfg.api.baseUrl);
+  const slugPreview = `${hostLabel}/${cfg.basics.slug || '—'}`;
+  const stepIndexById = (id) => WIZARD.STEPS.findIndex((s) => s.id === id);
   const rows = [
-    ['fa-server', 'Environment', cfg.api.env],
-    ['fa-signature', 'Event', summary.eventName || 'Untitled event'],
-    ['fa-link', 'Keyword', `cbo.io/${cfg.basics.slug || '—'}`],
-    ['fa-calendar', 'Schedule', cfg.basics.startDate ? `${cfg.basics.startDate} ${cfg.basics.startTime || ''}`.trim() : 'Dates not set'],
-    ['fa-users', 'Bidders', `${summary.bidderCount}`],
-    ['fa-gavel', 'Items', `${summary.itemCount} (${summary.itemBreakdown.silent}S · ${summary.itemBreakdown.live}L · ${summary.itemBreakdown.donation}D · ${summary.itemBreakdown.quantity}Q)`],
-    ['fa-ticket', 'Ticket pages', summary.ticketPages.enabled ? `${summary.ticketPages.pageCount} pages` : 'Off'],
-    ['fa-address-card', 'Contact', `${cfg.basics.contactFirstName || ''} ${cfg.basics.contactLastName || ''}`.trim() || '—'],
+    ['connect', 'fa-server', 'Environment', `${cfg.api.env} · org ${cfg.api.organizationId || '—'}`],
+    ['basics', 'fa-signature', 'Event', summary.eventName || 'Untitled event'],
+    ['basics', 'fa-link', 'Keyword', slugPreview],
+    ['basics', 'fa-calendar', 'Schedule', cfg.basics.startDate ? `${cfg.basics.startDate} ${cfg.basics.startTime || ''}`.trim() : 'Dates not set'],
+    ['basics', 'fa-address-card', 'Contact', `${cfg.basics.contactFirstName || ''} ${cfg.basics.contactLastName || ''}`.trim() || '—'],
+    ['bidders', 'fa-users', 'Bidders', `${summary.bidderCount}`],
+    ['items', 'fa-gavel', 'Items', `${summary.itemCount} (${summary.itemBreakdown.silent}S · ${summary.itemBreakdown.live}L · ${summary.itemBreakdown.donation}D · ${summary.itemBreakdown.quantity}Q)`],
+    ['auction', 'fa-sliders', 'Auction settings', summarizeAuctionSettingsRow(cfg.auctionSettings)],
+    ['tickets', 'fa-ticket', 'Ticket pages', summary.ticketPages.enabled ? `${summary.ticketPages.pageCount} page${summary.ticketPages.pageCount === 1 ? '' : 's'}` : 'Off'],
+    ['activity', 'fa-bolt', 'Post-create activity', summarizePostCreateRow(cfg.postCreateActivity)],
   ];
   const envSafe = Object.hasOwn(EVENT_MODEL.ENVIRONMENTS, cfg.api.env);
   return (
@@ -474,20 +589,151 @@ function ReviewStep({ summary, cfg }) {
         <div className="review-hero-mark"><i className="fa-solid fa-rocket" /></div>
         <div className="review-hero-text">
           <strong>{summary.eventName || 'Untitled event'}</strong>
-          <span>cbo.io/{cfg.basics.slug || '—'}</span>
+          <span>{slugPreview}</span>
         </div>
         <span className={`review-env ${envSafe ? 'ok' : 'warn'}`}>{cfg.api.env}</span>
       </div>
       <div className="review-rows">
-        {rows.map(([icon, label, value]) => (
-          <div className="review-row" key={label}>
-            <span className="rr-icon"><i className={`fa-solid ${icon}`} /></span>
-            <span className="rr-label">{label}</span>
-            <span className="rr-value">{value}</span>
-          </div>
-        ))}
+        {rows.map(([stepId, icon, label, value]) => {
+          const targetIdx = stepIndexById(stepId);
+          return (
+            <button
+              type="button"
+              className="review-row is-clickable"
+              key={label}
+              onClick={() => targetIdx >= 0 && onJumpStep?.(targetIdx)}
+              title={`Edit ${label.toLowerCase()}`}
+            >
+              <span className="rr-icon"><i className={`fa-solid ${icon}`} /></span>
+              <span className="rr-label">{label}</span>
+              <span className="rr-value">{value}</span>
+              <span className="rr-edit">Edit <i className="fa-solid fa-chevron-right" /></span>
+            </button>
+          );
+        })}
       </div>
     </div>
+  );
+}
+
+function normalizeRecentAdminUrl(item) {
+  const raw = String(item?.adminUrl || '').trim();
+  const slug = String(item?.slug || '').trim();
+  if (!raw || !slug) return raw;
+  try {
+    const parsed = new URL(raw);
+    // Upgrade legacy /events/<slug> links (which ClickBid 301s to the ticket page)
+    // to the real Event Admin route so History opens straight into Event Admin.
+    if (parsed.pathname === `/events/${slug}`) {
+      return EVENT_MODEL.buildAdminEventUrl(parsed.origin, slug);
+    }
+  } catch (_) { /* keep raw */ }
+  return raw;
+}
+
+function RecentEventsDrawer({ items, onClose, onClear }) {
+  const [copiedKey, setCopiedKey] = useState('');
+
+  const copyValue = async (key, text) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((curr) => (curr === key ? '' : curr)), 1600);
+    } catch (_) { /* clipboard blocked */ }
+  };
+
+  const formatWhen = (iso) => {
+    try {
+      return new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    } catch (_) {
+      return '';
+    }
+  };
+
+  return (
+    <>
+      <div className="settings-backdrop" onClick={onClose} />
+      <aside className="settings-aside" role="dialog" aria-label="Recent created events">
+        <div className="settings-aside-head">
+          <h2>Recent events</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {items.length > 0 && (
+              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={onClear}>
+                <i className="fa-regular fa-trash-can" /> Clear
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close recent events">
+              <i className="fa-solid fa-xmark" />
+            </button>
+          </div>
+        </div>
+        <div className="settings-aside-body">
+          {items.length === 0 ? (
+            <div className="item-empty">
+              <i className="fa-solid fa-clock-rotate-left" />
+              No events created yet on this machine. Created events will appear here for quick copy and launch.
+            </div>
+          ) : (
+            <div className="recent-list">
+              {items.map((item) => {
+                const resolvedAdminUrl = normalizeRecentAdminUrl(item);
+                return (
+                <div className="recent-card" key={item.id}>
+                  <div className="recent-card-head">
+                    <div className="recent-card-title">
+                      <strong>{item.eventName || item.slug}</strong>
+                      <span className="recent-card-meta">
+                        <code>{item.slug}</code>
+                        {item.eventId ? ` · ID ${item.eventId}` : ''}
+                      </span>
+                    </div>
+                    <span className="recent-env-pill">{item.env}</span>
+                  </div>
+                  <div className="recent-card-sub">
+                    <span>{item.bidderCount || 0} bidders · {item.itemCount || 0} items</span>
+                    <span>{formatWhen(item.createdAt)}</span>
+                  </div>
+                  <div className="recent-card-actions">
+                    {resolvedAdminUrl && (
+                      <>
+                        <a className="btn btn-outline btn-sm" href={resolvedAdminUrl} target="_blank" rel="noreferrer">
+                          <i className="fa-solid fa-arrow-up-right-from-square" /> Admin
+                        </a>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => copyValue(`${item.id}:admin`, resolvedAdminUrl)}
+                        >
+                          <i className={`fa-solid ${copiedKey === `${item.id}:admin` ? 'fa-check' : 'fa-copy'}`} />
+                          {copiedKey === `${item.id}:admin` ? 'Copied' : 'Copy admin'}
+                        </button>
+                      </>
+                    )}
+                    {item.publicUrl && (
+                      <>
+                        <a className="btn btn-outline btn-sm" href={item.publicUrl} target="_blank" rel="noreferrer">
+                          <i className="fa-solid fa-globe" /> Public
+                        </a>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => copyValue(`${item.id}:public`, item.publicUrl)}
+                        >
+                          <i className={`fa-solid ${copiedKey === `${item.id}:public` ? 'fa-check' : 'fa-copy'}`} />
+                          {copiedKey === `${item.id}:public` ? 'Copied' : 'Copy public'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </aside>
+    </>
   );
 }
 
@@ -504,8 +750,30 @@ function App() {
   const currentStep = WIZARD.STEPS[step];
   const goto = (n) => setStep(Math.max(0, Math.min(WIZARD.STEPS.length - 1, n)));
   const [showSettings, setShowSettings] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [recentEvents, setRecentEvents] = useState(loadRecentEvents);
   const [quickStartId, setQuickStartId] = useState('');
   const closeSettings = () => setShowSettings(false);
+  const closeHistory = () => setShowHistory(false);
+  const recordCreatedEvent = (entry) => {
+    if (!entry) return;
+    setRecentEvents((current) => {
+      const next = [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          createdAt: new Date().toISOString(),
+          ...entry,
+        },
+        ...current,
+      ].slice(0, MAX_RECENT_EVENTS);
+      saveRecentEvents(next);
+      return next;
+    });
+  };
+  const clearRecentEvents = () => {
+    setRecentEvents([]);
+    saveRecentEvents([]);
+  };
   // First-run guide: shown until an org token exists or the user dismisses it.
   const [guideDismissed, setGuideDismissed] = useState(() => {
     try { return window.localStorage?.getItem('mkEvent.onboarding.firstRunGuideDismissed') === '1'; }
@@ -526,6 +794,7 @@ function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try { window.localStorage?.setItem('mkEvent.onboarding.theme', theme); } catch (_) { /* ignore */ }
+    try { window.mkEventDesktop?.windowControls?.setTheme?.(theme); } catch (_) { /* ignore */ }
   }, [theme]);
   useEffect(() => { setTestState('idle'); setTestError(''); },
     [cfg.api.env, cfg.api.organizationId, cfg.api.orgToken, cfg.api.baseUrl]);
@@ -534,14 +803,24 @@ function App() {
   useEffect(() => savePresetLibrary(savedPresets), [savedPresets]);
 
   useEffect(() => {
-    if (!showSettings) return undefined;
-    const onKeyDown = (event) => { if (event.key === 'Escape') closeSettings(); };
+    const onKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === ',' && !runRequest) {
+        event.preventDefault();
+        setShowHistory(false);
+        setShowSettings((open) => !open);
+        return;
+      }
+      if (event.key === 'Escape') {
+        if (showSettings) closeSettings();
+        else if (showHistory) closeHistory();
+      }
+    };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [showSettings]);
+  }, [showSettings, showHistory, runRequest]);
 
-  // Lock background scroll while the settings drawer or the run modal is open.
-  const overlayOpen = showSettings || Boolean(runRequest) || presetNameDraft !== null;
+  // Lock background scroll while a drawer or modal is open.
+  const overlayOpen = showSettings || showHistory || Boolean(runRequest) || presetNameDraft !== null;
   useEffect(() => {
     if (!overlayOpen) return undefined;
     const previousOverflow = document.body.style.overflow;
@@ -549,14 +828,28 @@ function App() {
     return () => { document.body.style.overflow = previousOverflow; };
   }, [overlayOpen]);
   const importInputRef = useRef(null);
-  const recipe = useMemo(() => EVENT_MODEL.buildRecipe(cfg), [cfg]);
-  const summary = useMemo(() => EVENT_MODEL.summarizeRecipe(recipe), [recipe]);
+  // Only build the full recipe (which can generate 500+ bidders/items) when
+  // viewing the Review step or actually launching a creation run.
+  const isReviewStep = currentStep.id === 'review';
+  const summary = useMemo(
+    () => (isReviewStep ? EVENT_MODEL.summarizeRecipe(EVENT_MODEL.buildRecipe(cfg)) : null),
+    [cfg, isReviewStep],
+  );
 
   const openRunModal = () => {
+    const builtRecipe = EVENT_MODEL.buildRecipe(cfg);
     setRunRequest({
       config: cloneData(cfg),
-      recipe: cloneData(recipe),
+      recipe: cloneData(builtRecipe),
     });
+  };
+
+  const handleCreateAnother = () => {
+    const freshName = EVENT_MODEL.randomEventName();
+    const freshSlug = EVENT_MODEL.slugifyForClickBid(freshName);
+    setRunRequest(null);
+    setSlugCheck({ state: 'idle', slug: '', message: '' });
+    set('basics')({ name: freshName, slug: freshSlug });
   };
 
   const exportRecipe = () => {
@@ -643,12 +936,12 @@ function App() {
     }
 
     if (!cfg.api.organizationId || !cfg.api.orgToken) {
-      const next = { state: 'idle', slug: normalizedSlug, message: 'Enter organization ID and org token to check keyword availability.' };
+      const next = { state: 'info', slug: normalizedSlug, message: 'Enter organization ID and org token to check keyword availability.' };
       setSlugCheck(next);
       return next;
     }
 
-    setSlugCheck({ state: 'checking', slug: normalizedSlug, message: '' });
+    setSlugCheck({ state: 'checking', slug: normalizedSlug, message: 'Checking…' });
     try {
       const result = await EVENT_MODEL.validateEventSlugAvailability(cfg.api, normalizedSlug);
       const next = result.isValid
@@ -697,7 +990,7 @@ function App() {
           setQuickStartId(preset.id);
         }} activeQuickStart={quickStartId} onTest={testConnection} testState={testState} testError={testError} />;
       case 'basics':
-        return <BasicsBody data={cfg.basics} set={set('basics')} slugCheck={slugCheck} onCheckSlug={checkSlugAvailability} />;
+        return <BasicsBody data={cfg.basics} baseUrl={cfg.api.baseUrl} set={set('basics')} slugCheck={slugCheck} onCheckSlug={checkSlugAvailability} />;
       case 'bidders':
         return <BiddersBody data={cfg.bidders} set={set('bidders')} />;
       case 'items':
@@ -709,7 +1002,7 @@ function App() {
       case 'activity':
         return <PostCreateActivityBody data={cfg.postCreateActivity} ticketPages={cfg.ticketPages} auctionSettings={cfg.auctionSettings} set={set('postCreateActivity')} />;
       case 'review':
-        return <ReviewStep summary={summary} cfg={cfg} />;
+        return <ReviewStep summary={summary} cfg={cfg} onJumpStep={goto} />;
       default:
         return null;
     }
@@ -718,7 +1011,12 @@ function App() {
   return (
     <>
       <TitleBar />
-      <AppTop cfg={cfg} onOpenSettings={() => setShowSettings(true)} />
+      <AppTop
+        cfg={cfg}
+        recentCount={recentEvents.length}
+        onOpenHistory={() => { setShowSettings(false); setShowHistory(true); }}
+        onOpenSettings={() => { setShowHistory(false); setShowSettings(true); }}
+      />
       {!guideDismissed && !cfg.api.orgToken && !showSettings && (
         <div className="coach-mark" role="note" aria-label="First-time setup">
           <span className="coach-arrow" />
@@ -753,7 +1051,16 @@ function App() {
         <PresetNameModal initialName={presetNameDraft} onSave={confirmSavePreset} onCancel={() => setPresetNameDraft(null)} />
       )}
       {runRequest && (
-        <RunModal config={runRequest.config} recipe={runRequest.recipe} onClose={() => setRunRequest(null)} />
+        <RunModal
+          config={runRequest.config}
+          recipe={runRequest.recipe}
+          onClose={() => setRunRequest(null)}
+          onCreated={recordCreatedEvent}
+          onCreateAnother={handleCreateAnother}
+        />
+      )}
+      {showHistory && (
+        <RecentEventsDrawer items={recentEvents} onClose={closeHistory} onClear={clearRecentEvents} />
       )}
       {showSettings && (
         <>
