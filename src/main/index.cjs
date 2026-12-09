@@ -48,7 +48,6 @@ ipcMain.on('secure-settings:save', (event, json) => {
 
 // Custom titlebar (frameless window): the renderer draws its own
 // minimize/maximize/close buttons and drives them over IPC.
-Menu.setApplicationMenu(null);
 
 ipcMain.on('window:minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
 ipcMain.on('window:maximize-toggle', (event) => {
@@ -153,6 +152,7 @@ async function startProxyWithRetry() {
 }
 
 async function boot() {
+  Menu.setApplicationMenu(null);
   if (app.isPackaged) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(process.resourcesPath, 'ms-playwright');
   }
@@ -193,8 +193,7 @@ async function boot() {
   // Pass teardown so the updater can fully shut the proxy and any fallback
   // child processes down BEFORE the installer runs — otherwise NSIS finds a
   // running mkEvent.exe and reports "mkEvent cannot be closed".
-  // Canada build: never auto-update, or the regular mkEvent release would replace it.
-  if (app.isPackaged && false) {
+  if (app.isPackaged) {
     require('./updater.cjs').initAutoUpdater(() => window, teardown);
   }
 }

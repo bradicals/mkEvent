@@ -15,8 +15,8 @@
     "release:win": "npm run build && electron-builder --win --publish always"
   },
   "build": {
-    "appId": "io.cbo.mkevent.canada",
-    "productName": "mkEvent-EXPERIMENTAL CANADA BUILD",
+    "appId": "io.cbo.mkevent",
+    "productName": "mkEvent",
     "directories": {
       "output": "release"
     },
@@ -29,6 +29,7 @@
     ],
     "asarUnpack": [
       "browser-fallback.cjs",
+      "src/main/clickbid-helpers.cjs",
       "node_modules/playwright/**",
       "node_modules/playwright-core/**",
       "node_modules/@faker-js/**"

@@ -550,7 +550,7 @@ code, kbd, pre { background: var(--chip-bg); border-color: var(--card-border); c
   user-select: none;
   background: var(--topbar-bg);
   border-bottom: 1px solid var(--topbar-border);
-  position: sticky; top: 0; z-index: 20;
+  position: sticky; top: 0; z-index: 200;
 }
 .titlebar-title { padding: 0 14px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .titlebar-controls { display: flex; height: 100%; -webkit-app-region: no-drag; }
@@ -561,6 +561,7 @@ code, kbd, pre { background: var(--chip-bg); border-color: var(--card-border); c
 }
 .titlebar-btn:hover { background: var(--chip-bg); color: var(--heading); }
 .titlebar-close:hover { background: #e81123; color: #fff; }
-.mdl2 { font-family: 'Segoe MDL2 Assets'; font-size: 10px; line-height: 1; }
-/* The app header sticks below the titlebar when the titlebar is present. */
+/* Offset sticky header, coach mark, and side drawer below the 34px titlebar. */
 .titlebar + .app-top { top: 34px; }
+.titlebar ~ .coach-mark { top: 108px; }
+.titlebar ~ .settings-aside { top: 34px; }

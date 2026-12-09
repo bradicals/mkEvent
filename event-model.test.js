@@ -1228,31 +1228,6 @@ test('browserFallbackCreateEvent posts to the proxy fallback endpoint', async ()
   }
 });
 
-test('browserFallbackApplyPostItemConfig posts to the proxy post-item endpoint', async () => {
-  const originalFetch = global.fetch;
-  let capturedUrl;
-  let capturedBody;
-  global.fetch = async (url, options) => {
-    capturedUrl = url;
-    capturedBody = JSON.parse(options.body);
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, eventId: 'evt-qty' }),
-    };
-  };
-
-  try {
-    const result = await model.browserFallbackApplyPostItemConfig('http://localhost:9999/proxy', { eventId: 'evt-qty', quantityItems: [{ id: '12' }] });
-    assert.equal(capturedUrl, 'http://localhost:9999/fallback/post-item-config');
-    assert.equal(capturedBody.eventId, 'evt-qty');
-    assert.equal(capturedBody.quantityItems[0].id, '12');
-    assert.equal(result.eventId, 'evt-qty');
-  } finally {
-    global.fetch = originalFetch;
-  }
-});
-
 test('httpCreateEvent posts to the http create endpoint', async () => {
   const originalFetch = global.fetch;
   let capturedUrl;
@@ -1339,6 +1314,15 @@ test('normalizeTicketPages clamps pageCount and defaults it from explicit pages'
   assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 500, pages: [] }).pageCount, 30);
   assert.equal(model.normalizeTicketPages({ enabled: true, pageCount: 0, pages: [] }).pageCount, 1);
   assert.equal(model.normalizeTicketPages().pageCount, 1);
+
+  // Clearing pageCount (0) on an existing multi-page config clamps to 1 instead of snapping back.
+  const cleared = model.normalizeTicketPages({
+    enabled: true,
+    pageCount: 0,
+    pages: [{ formName: 'tix' }, { formName: 'tix2' }, { formName: 'tix3' }],
+  });
+  assert.equal(cleared.pageCount, 1);
+  assert.equal(cleared.pages.length, 1);
 
   // Old recipes with explicit multi-page arrays and no pageCount keep every page.
   const legacy = model.normalizeTicketPages({
@@ -1498,4 +1482,13 @@ test('raiseTicketAvailabilityForPurchases leaves the config alone when nothing w
   }
   const purchasesOff = configWithTicketPurchases({ ...tooMany, enabled: false });
   assert.equal(model.raiseTicketAvailabilityForPurchases(purchasesOff), purchasesOff);
+});
+
+test('buildRecipe raises ticket availability automatically for programmatic runs', () => {
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    ...configWithTicketPurchases({ targetMode: 'specific', targetType: 'sponsor-ticket', targetIndex: 0, quantity: 1, paymentMix: { cash: 30 } }, { sponsors: 10 }),
+  };
+  const recipe = model.buildRecipe(config);
+  assert.equal(recipe.ticketPages.pages[0].sponsors[0].availability, 33);
 });

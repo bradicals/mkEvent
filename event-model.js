@@ -651,7 +651,10 @@
     // Ticket 7720 follow-up: expand pageCount into clones of the template page
     // so QA can reproduce many-page events (e.g. 17 pages breaking manage_tickets).
     // The UI only writes back pages[0], so expanding here re-propagates template edits.
-    const pageCount = Math.min(30, Math.max(1, Math.round(Number(base.pageCount)) || pages.length));
+    const rawPageCount = base.pageCount == null || base.pageCount === ''
+      ? pages.length
+      : Math.round(Number(base.pageCount));
+    const pageCount = Math.min(30, Math.max(1, Number.isFinite(rawPageCount) ? rawPageCount : 1));
     while (pages.length < pageCount) {
       const clone = JSON.parse(JSON.stringify(pages[0]));
       const suffix = String(pages.length + 1);
@@ -1280,6 +1283,8 @@
     ticketPages.pages = prunedTicketPages;
     ticketPages.itemSelectionDrops = itemSelectionDrops;
     const postCreateActivity = normalizePostCreateActivity(config.postCreateActivity, ticketPages);
+    const raised = raiseTicketAvailabilityForPurchases({ ticketPages, postCreateActivity });
+    if (raised?.ticketPages?.pages) ticketPages.pages = raised.ticketPages.pages;
     const envKey = ENVIRONMENTS[config.api.env] ? config.api.env : 'stage';
     const envPreset = ENVIRONMENTS[envKey];
     const baseUrl = envPreset.baseUrl;
@@ -1812,8 +1817,8 @@
     return `${base}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
   }
 
-  async function browserFallbackCreateEvent(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/create-event'), {
+  async function postFallbackTool(proxyUrl, path, payload, errorPrefix, { carryEventLikelyCreated = false } = {}) {
+    const response = await fetch(proxyToolUrl(proxyUrl, path), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
@@ -1824,92 +1829,29 @@
       data = await response.json();
     } catch (_) {
       const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback failed with HTTP ${response.status}`);
+      throw new Error(text || `${errorPrefix} failed with HTTP ${response.status}`);
     }
 
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback failed with HTTP ${response.status}`);
-  }
-
-  async function browserFallbackApplyPostItemConfig(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-item-config'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-    });
-
-    let data;
-    try {
-      data = await response.json();
-    } catch (_) {
-      const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback post-item config failed with HTTP ${response.status}`);
-    }
-
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback post-item config failed with HTTP ${response.status}`);
-  }
-
-  async function httpCreateEvent(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/create-event-http'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
-    });
-    let data;
-    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP create failed with HTTP ${response.status}`); }
     if (response.ok && data?.ok) return data;
-    const err = new Error(data?.message || data?.error || `HTTP create failed with HTTP ${response.status}`);
-    // Re-attach the duplicate-event guard flag carried through the JSON envelope.
-    if (data?.eventLikelyCreated) err.eventLikelyCreated = true;
+
+    const err = new Error(data?.message || data?.error || `${errorPrefix} failed with HTTP ${response.status}`);
+    if (carryEventLikelyCreated && data?.eventLikelyCreated) err.eventLikelyCreated = true;
+    if (data?.requires2FA) err.requires2FA = true;
     throw err;
   }
 
-  async function httpApplyPostItemConfig(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-item-config-http'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
-    });
-    let data;
-    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP post-item config failed with HTTP ${response.status}`); }
-    if (response.ok && data?.ok) return data;
-    throw new Error(data?.message || data?.error || `HTTP post-item config failed with HTTP ${response.status}`);
-  }
-
-  async function httpApplyPostCreateActivity(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-create-activity-http'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
-    });
-    let data;
-    try { data = await response.json(); } catch (_) { const t = await response.text().catch(() => ''); throw new Error(t || `HTTP post-create activity failed with HTTP ${response.status}`); }
-    if (response.ok && data?.ok) return data;
-    throw new Error(data?.message || data?.error || `HTTP post-create activity failed with HTTP ${response.status}`);
-  }
-
-  async function browserFallbackApplyPostCreateActivity(proxyUrl, payload) {
-    const response = await fetch(proxyToolUrl(proxyUrl, '/fallback/post-create-activity'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-    });
-
-    let data;
-    try {
-      data = await response.json();
-    } catch (_) {
-      const text = await response.text().catch(() => '');
-      throw new Error(text || `Browser fallback post-create activity failed with HTTP ${response.status}`);
-    }
-
-    if (response.ok && data?.ok) {
-      return data;
-    }
-
-    throw new Error(data?.message || data?.error || `Browser fallback post-create activity failed with HTTP ${response.status}`);
-  }
+  const browserFallbackCaptureSession = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/capture-session', payload, 'Browser 2FA login');
+  const browserFallbackCreateEvent = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event', payload, 'Browser fallback');
+  const httpCreateEvent = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/create-event-http', payload, 'HTTP create', { carryEventLikelyCreated: true });
+  const httpApplyPostItemConfig = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config');
+  const httpApplyPostCreateActivity = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity-http', payload, 'HTTP post-create activity');
+  const browserFallbackApplyPostCreateActivity = (proxyUrl, payload) =>
+    postFallbackTool(proxyUrl, '/fallback/post-create-activity', payload, 'Browser fallback post-create activity');
 
   return {
     DEFAULT_CONFIG,
@@ -1923,7 +1865,7 @@
     RECIPE_VERSION,
     apiBaseUrlFrom,
     apiProxyCall,
-    browserFallbackApplyPostItemConfig,
+    browserFallbackCaptureSession,
     browserFallbackApplyPostCreateActivity,
     browserFallbackCreateEvent,
     httpCreateEvent,

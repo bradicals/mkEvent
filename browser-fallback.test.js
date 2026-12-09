@@ -36,44 +36,6 @@ test('requirePlaywright accepts an explicit module override', () => {
   }
 });
 
-test('assignExistingMerchantAccount assigns existing Stripe account via direct AJAX', async () => {
-  const actions = [];
-  const fakePage = {
-    evaluate: async (_fn, action) => {
-      actions.push(action);
-      if (action === 'check_existing_account') {
-        return { status: 200, body: { success: true, alreadyExists: true, id: 123, ein: '12-3456789', countryId: 1 } };
-      }
-      if (action === 'assign_existing_account') {
-        return { status: 200, body: { success: true, message: 'Account has been updated' } };
-      }
-      throw new Error(`Unexpected action ${action}`);
-    },
-  };
-
-  const result = await fallback.assignExistingMerchantAccount(fakePage);
-
-  assert.deepEqual(actions, ['check_existing_account', 'assign_existing_account']);
-  assert.equal(result.applied, true);
-  assert.equal(result.action, 'assign_existing_account');
-});
-
-test('assignExistingMerchantAccount skips when no existing Stripe account is found', async () => {
-  const actions = [];
-  const fakePage = {
-    evaluate: async (_fn, action) => {
-      actions.push(action);
-      return { status: 200, body: { success: true, alreadyExists: false, id: 123, ein: '12-3456789', countryId: 1 } };
-    },
-  };
-
-  const result = await fallback.assignExistingMerchantAccount(fakePage);
-
-  assert.deepEqual(actions, ['check_existing_account']);
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, 'no existing Stripe account found for this EIN');
-});
-
 test('buildTicketPagePlans preserves first default form and resolves duplicate names', () => {
   const plans = fallback.buildTicketPagePlans({
     enabled: true,
@@ -255,49 +217,6 @@ test('createTemporaryCheckoutPage creates an isolated browser context', async ()
   assert.equal(calls[1], 'newPage');
   await checkout.close();
   assert.equal(calls[2], 'closeContext');
-});
-
-test('createBidderSessionCache reuses sessions and closes them once', async () => {
-  const calls = [];
-  const cache = fallback.createBidderSessionCache(async (bidderId) => {
-    calls.push(['auth', bidderId]);
-    return {
-      bidderPage: { bidderId },
-      bidderContext: {
-        close: async () => calls.push(['close', bidderId]),
-      },
-    };
-  });
-
-  const first = await cache.get(10);
-  const second = await cache.get('10');
-  const third = await cache.get(11);
-
-  assert.equal(first, second);
-  assert.notEqual(first, third);
-  assert.deepEqual(calls, [['auth', 10], ['auth', 11]]);
-
-  await cache.closeAll();
-  assert.deepEqual(calls, [['auth', 10], ['auth', 11], ['close', 10], ['close', 11]]);
-});
-
-test('createBidderSessionCache retries after failed authentication', async () => {
-  let attempts = 0;
-  const cache = fallback.createBidderSessionCache(async () => {
-    attempts += 1;
-    if (attempts === 1) throw new Error('temporary auth failure');
-    return {
-      bidderPage: { ok: true },
-      bidderContext: { close: async () => undefined },
-    };
-  });
-
-  await assert.rejects(() => cache.get(12), /temporary auth failure/);
-  const session = await cache.get(12);
-
-  assert.deepEqual(session.bidderPage, { ok: true });
-  assert.equal(attempts, 2);
-  await cache.closeAll();
 });
 
 test('gotoResolvedPublicTicketPage navigates directly without admin discovery', async () => {
@@ -665,28 +584,6 @@ test('ticketPurchaseConcurrencyForPlan uses browser concurrency for credit-card/
   assert.equal(fallback.ticketPurchaseConcurrencyForPlan(['check', 'cash', 'invoice']), api);
 });
 
-test('seedCustomPaymentTypes posts each name in-page and records applied/warnings', async () => {
-  const calls = [];
-  const page = {
-    evaluate: async (_fn, arg) => {
-      calls.push(arg);
-      if (arg.typeName === 'xy') {
-        return { status: 422, body: { message: 'The name field must be at least 3 characters.' } };
-      }
-      return { status: 200, body: { success: true, custom_payment_type: { id: calls.length, name: arg.typeName } } };
-    },
-  };
-
-  const result = await fallback.seedCustomPaymentTypes(page, 'my-event', ['Venmo', 'xy', 'Zelle']);
-
-  assert.deepEqual(calls.map((c) => c.slug), ['my-event', 'my-event', 'my-event']);
-  assert.equal(result.applied.length, 2);
-  assert.equal(result.applied[0].name, 'Venmo');
-  assert.equal(result.applied[0].id, 1);
-  assert.equal(result.warnings.length, 1);
-  assert.match(result.warnings[0].message, /at least 3 characters/);
-});
-
 test('buildButlerCheckoutPlan expands per-type counts and warns on unknown types', () => {
   const typeIds = new Map([
     ['venmo', { id: '281', name: 'Venmo' }],
@@ -1047,6 +944,13 @@ test('completeTicketCheckout clicks Submit and then Checkout again after the reC
 
 // A reCAPTCHA whose grid swaps each clicked photo for a new one on the first `swapLooks` looks,
 // after which nothing is left to pick. Verify is accepted only when `acceptVerify` is set.
+const tempDirsToClean = [];
+process.on('exit', () => {
+  for (const dir of tempDirsToClean) {
+    try { require('node:fs').rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
 function fakeSwappingRecaptcha({ swapLooks, acceptVerify }) {
   const state = { looks: 0, verifies: 0, solved: false };
   const anchorFrame = {
@@ -1073,6 +977,7 @@ function fakeSwappingRecaptcha({ swapLooks, acceptVerify }) {
     return { ok: true, json: async () => ({ answers: { c1: { noul: state.looks <= swapLooks ? 0.9 : 0.1 } } }) };
   };
   const gridDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'mkevent-grid-'));
+  tempDirsToClean.push(gridDir);
   return { state, page, options: { apiKey: 'k', fetchImpl, gridDir } };
 }
 
@@ -1238,6 +1143,7 @@ function fakeStuckSubmitPage({ disabled }) {
 
 test('completeTicketCheckout reports the card form and saves a screenshot when Submit stays disabled', async () => {
   const logDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'mkevent-submit-'));
+  tempDirsToClean.push(logDir);
   const page = fakeStuckSubmitPage({ disabled: true });
   let message = '';
   await fallback.completeTicketCheckout(page, { logDir }).catch((err) => { message = err.message; });
@@ -1256,4 +1162,22 @@ test('completeTicketCheckout passes on the original error when Submit fails for 
   const page = fakeStuckSubmitPage({ disabled: false });
   await assert.rejects(fallback.completeTicketCheckout(page), /Timeout 30000ms exceeded/);
   assert.equal(page.screenshots.length, 0);
+});
+
+test('createReusableCheckoutWorkerPool accepts a Browser directly and closes partial contexts on error', async () => {
+  let closed = 0;
+  let created = 0;
+  const fakeBrowser = {
+    newContext: async () => {
+      created += 1;
+      if (created === 2) throw new Error('boom on second slot');
+      return {
+        newPage: async () => ({ url: () => 'about:blank' }),
+        clearCookies: async () => {},
+        close: async () => { closed += 1; },
+      };
+    },
+  };
+  await assert.rejects(() => fallback.createReusableCheckoutWorkerPool(fakeBrowser, 2, { blockNonEssential: false }), /boom on second slot/);
+  assert.equal(closed, 1, 'partial contexts must be closed if slot creation fails');
 });

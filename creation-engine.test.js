@@ -4,8 +4,8 @@ const model = require('./event-model.js');
 const engine = require('./creation-engine.js');
 const originalApiProxyCall = model.apiProxyCall;
 const originalValidateEventSlugAvailability = model.validateEventSlugAvailability;
+const originalBrowserFallbackCaptureSession = model.browserFallbackCaptureSession;
 const originalBrowserFallbackCreateEvent = model.browserFallbackCreateEvent;
-const originalBrowserFallbackApplyPostItemConfig = model.browserFallbackApplyPostItemConfig;
 const originalBrowserFallbackApplyPostCreateActivity = model.browserFallbackApplyPostCreateActivity;
 const originalHttpCreateEvent = model.httpCreateEvent;
 const originalHttpApplyPostItemConfig = model.httpApplyPostItemConfig;
@@ -77,8 +77,8 @@ test.beforeEach(() => {
 test.afterEach(() => {
   model.apiProxyCall = originalApiProxyCall;
   model.validateEventSlugAvailability = originalValidateEventSlugAvailability;
+  model.browserFallbackCaptureSession = originalBrowserFallbackCaptureSession;
   model.browserFallbackCreateEvent = originalBrowserFallbackCreateEvent;
-  model.browserFallbackApplyPostItemConfig = originalBrowserFallbackApplyPostItemConfig;
   model.browserFallbackApplyPostCreateActivity = originalBrowserFallbackApplyPostCreateActivity;
   model.httpCreateEvent = originalHttpCreateEvent;
   model.httpApplyPostItemConfig = originalHttpApplyPostItemConfig;
@@ -655,10 +655,9 @@ test('createEvent applies quantity item tiers and ticket-page attachments after 
   ]);
   mockApiProxyCall(apiStubs);
 
-  let capturedFallbackPayload = null;
-  model.httpApplyPostItemConfig = async () => { throw new Error('http-stub-throw'); };
-  model.browserFallbackApplyPostItemConfig = async (_proxyUrl, payload) => {
-    capturedFallbackPayload = payload;
+  let capturedPayload = null;
+  model.httpApplyPostItemConfig = async (_proxyUrl, payload) => {
+    capturedPayload = payload;
     return { ok: true, postItemConfig: { applied: [{ section: 'quantityItemTier' }], skipped: [], warnings: [] } };
   };
 
@@ -704,13 +703,13 @@ test('createEvent applies quantity item tiers and ticket-page attachments after 
   const result = await engine.createEvent(config, recipe, { onLog: (e) => logs.push(e) });
 
   assert.equal(result.eventId, 'evt-qty');
-  assert.ok(capturedFallbackPayload);
-  assert.equal(capturedFallbackPayload.eventId, 'evt-qty');
-  assert.equal(capturedFallbackPayload.quantityItems.length, 2);
-  assert.equal(capturedFallbackPayload.quantityItems[0].id, 'item-qty-bulk-1');
-  assert.equal(capturedFallbackPayload.quantityItems[1].id, 'item-qty-1');
-  assert.deepEqual(capturedFallbackPayload.ticketPages.pages[0].quantityItemBulkIndexes, [0]);
-  assert.deepEqual(capturedFallbackPayload.ticketPages.pages[0].quantityItemExactIndexes, [0]);
+  assert.ok(capturedPayload);
+  assert.equal(capturedPayload.eventId, 'evt-qty');
+  assert.equal(capturedPayload.quantityItems.length, 2);
+  assert.equal(capturedPayload.quantityItems[0].id, 'item-qty-bulk-1');
+  assert.equal(capturedPayload.quantityItems[1].id, 'item-qty-1');
+  assert.deepEqual(capturedPayload.ticketPages.pages[0].quantityItemBulkIndexes, [0]);
+  assert.deepEqual(capturedPayload.ticketPages.pages[0].quantityItemExactIndexes, [0]);
   assert.ok(logs.some((l) => l.msg.includes('Applying ticket-page item attachments and quantity tiers')));
 });
 
@@ -1089,7 +1088,7 @@ test('createEvent uses HTTP admin create even when auctionSettings and ticketPag
   assert.ok(logs.some((l) => l.tag === 'ticket-pages' && l.msg.includes('HTTP admin ticket pages: 1 applied')));
 });
 
-test('createEvent tries HTTP post-create activity first and falls back to browser only on throw', async () => {
+test('createEvent runs post-create activity over HTTP and surfaces errors without invoking retired browser fallback', async () => {
   let httpCalls = 0;
   let browserCalls = 0;
   model.httpCreateEvent = async () => ({ ok: true, eventId: '8001', eventSlug: 'pca', adminUrl: 'https://cbodev2.com/events/pca' });
@@ -1114,9 +1113,9 @@ test('createEvent tries HTTP post-create activity first and falls back to browse
   assert.equal(httpCalls, 1);
   assert.equal(browserCalls, 0);
 
-  model.httpApplyPostCreateActivity = async () => { throw new Error('unsupported donation checkout'); };
-  await engine.createEvent(config, recipe, noopProgress());
-  assert.equal(browserCalls, 1);
+  model.httpApplyPostCreateActivity = async () => { throw new Error('HTTP post-create failed'); };
+  await assert.rejects(() => engine.createEvent(config, recipe, noopProgress()), /HTTP post-create failed/);
+  assert.equal(browserCalls, 0);
 });
 
 test('createEvent hands only deferred credit-card ticket purchases to browser fallback with skipAdminLogin and headed flag', async () => {
@@ -1171,4 +1170,121 @@ test('createEvent hands only deferred credit-card ticket purchases to browser fa
   assert.equal(capturedBrowserPayload.postCreateActivity.auctionActivity.enabled, false);
   assert.equal(capturedBrowserPayload.postCreateActivity.donationActivity.enabled, false);
   assert.equal(capturedBrowserPayload.postCreateActivity.butlerCheckouts.enabled, false);
+});
+
+test('createEvent does not re-run full post-create fallback when deferred CC browser handoff fails', async () => {
+  let browserCalls = 0;
+  model.httpCreateEvent = async () => ({ ok: true, eventId: '8003', eventSlug: 'splitccfail', adminUrl: 'https://cbodev2.com/events/splitccfail' });
+  model.httpApplyPostCreateActivity = async () => ({
+    ok: true,
+    postCreateActivity: {
+      applied: [{ section: 'ticketPurchase', paymentMethod: 'check' }],
+      skipped: [],
+      warnings: [],
+      browserRetryTicketPurchases: {
+        count: 1,
+        donationCount: 0,
+        formName: 'tix',
+        publicUrl: 'https://cbodev2.com/app/public/bidapp/splitccfail/tickets/tix',
+        requiresInteractiveRecaptcha: true,
+        ordinals: [{ purchaseIndex: 0, addDonation: false }],
+      },
+    },
+  });
+  model.browserFallbackApplyPostCreateActivity = async () => {
+    browserCalls += 1;
+    throw new Error('Browser CC checkout timed out');
+  };
+
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'SplitCCFail', slug: 'splitccfail', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: {
+      enabled: true,
+      ticketPurchases: { enabled: true, paymentMix: { check: 1, credit_card: 1 } },
+      auctionActivity: { enabled: false },
+      donationActivity: { enabled: false },
+      butlerCheckouts: { enabled: false },
+    },
+  };
+  const recipe = model.buildRecipe(config);
+  await assert.rejects(() => engine.createEvent(config, recipe, noopProgress()), /Browser CC checkout timed out/);
+  assert.equal(browserCalls, 1, 'should not catch CC handoff failure and re-run full post-create activity');
+});
+
+test('tryHttpCreate surfaces auction settings and ticket page warning details in progress logs', async () => {
+  model.httpCreateEvent = async () => ({
+    ok: true,
+    eventId: '8004',
+    eventSlug: 'warnlog',
+    adminUrl: 'https://cbodev2.com/events/warnlog',
+    auctionSettings: { applied: [], skipped: [], warnings: [{ setting: 'post_user_config', message: 'Invalid fee' }] },
+    ticketPages: { applied: [], skipped: [], warnings: [{ section: 'ticketPageRecord', formName: 'tix', name: 'VIP', message: 'HTTP 500' }] },
+  });
+  const warnings = [];
+  const callbacks = {
+    ...noopProgress(),
+    onLog(entry) {
+      if (entry.kind === 'warn') warnings.push(entry);
+    },
+  };
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'WarnLog', slug: 'warnlog', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: { enabled: false },
+  };
+  await engine.createEvent(config, model.buildRecipe(config), callbacks);
+  assert.ok(warnings.some((w) => w.tag === 'settings' && w.msg.includes('Invalid fee')));
+  assert.ok(warnings.some((w) => w.tag === 'ticket-pages' && w.msg.includes('VIP') && w.msg.includes('HTTP 500')));
+});
+
+test('createEvent captures 2FA session in headed browser then retries HTTP create immediately', async () => {
+  let apiCreateProbed = false;
+  let httpAttempts = 0;
+  let capturedSessionPayload = null;
+  let browserCreateCalled = false;
+  mockApiProxyCall(new Map());
+  const prevProxy = model.apiProxyCall;
+  model.apiProxyCall = (...args) => {
+    if (String(args[1]).includes('/events')) apiCreateProbed = true;
+    return prevProxy(...args);
+  };
+  model.httpCreateEvent = async () => {
+    httpAttempts += 1;
+    if (httpAttempts === 1) {
+      const err = new Error('Admin login requires 2FA verification.');
+      err.requires2FA = true;
+      throw err;
+    }
+    return { ok: true, eventId: '8005', eventSlug: 'dev2fa', adminUrl: 'https://cbodev.bid/events/dev2fa' };
+  };
+  model.browserFallbackCaptureSession = async (_proxyUrl, payload) => {
+    capturedSessionPayload = payload;
+    return { ok: true, sessionSaved: true };
+  };
+  model.browserFallbackCreateEvent = async () => {
+    browserCreateCalled = true;
+    return { ok: true, eventId: '9999', eventSlug: 'dev2fa' };
+  };
+
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev', organizationId: '2745', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'Dev2FA', slug: 'dev2fa', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: { enabled: false },
+  };
+  const result = await engine.createEvent(config, model.buildRecipe(config), noopProgress());
+  assert.equal(result.eventId, '8005');
+  assert.equal(httpAttempts, 2, 'should retry HTTP create immediately after 2FA session capture');
+  assert.equal(capturedSessionPayload?.headed, true, 'should launch headed browser for 2FA');
+  assert.equal(browserCreateCalled, false, 'should not run full browser create-event after 2FA session is saved');
+  assert.equal(apiCreateProbed, false, 'should skip V4 API event-create probe');
 });

@@ -138,7 +138,12 @@ function useConfig() {
   // field raises when it loses focus instead.
   const setCfg = (update, { raiseTicketLimits = true } = {}) => setCfgRaw((current) => {
     const next = typeof update === 'function' ? update(current) : update;
-    return raiseTicketLimits ? EVENT_MODEL.raiseTicketAvailabilityForPurchases(next) : next;
+    if (!raiseTicketLimits) return next;
+    // Only re-normalize ticket limits when ticket pages or activity actually changed (not on every unrelated keystroke).
+    if (next.ticketPages === current.ticketPages && next.postCreateActivity === current.postCreateActivity) {
+      return next;
+    }
+    return EVENT_MODEL.raiseTicketAvailabilityForPurchases(next);
   });
 
   // Save whenever api settings change
@@ -185,14 +190,28 @@ function TitleBar() {
     <div className="titlebar">
       <div className="titlebar-title">mkEvent</div>
       <div className="titlebar-controls">
-        <button className="titlebar-btn" onClick={() => controls.minimize()} aria-label="Minimize">
-          <span className="mdl2">{'\uE921'}</span>
+        <button type="button" className="titlebar-btn" onClick={() => controls.minimize()} aria-label="Minimize">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" strokeWidth="1.1" />
+          </svg>
         </button>
-        <button className="titlebar-btn" onClick={() => controls.maximizeToggle()} aria-label={maximized ? 'Restore' : 'Maximize'}>
-          <span className="mdl2">{maximized ? '\uE923' : '\uE922'}</span>
+        <button type="button" className="titlebar-btn" onClick={() => controls.maximizeToggle()} aria-label={maximized ? 'Restore' : 'Maximize'}>
+          {maximized ? (
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <rect x="1.5" y="3" width="5.5" height="5.5" fill="none" stroke="currentColor" strokeWidth="1.1" />
+              <path d="M3 3V1.5h5.5V7H7" fill="none" stroke="currentColor" strokeWidth="1.1" />
+            </svg>
+          ) : (
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.1" />
+            </svg>
+          )}
         </button>
-        <button className="titlebar-btn titlebar-close" onClick={() => controls.close()} aria-label="Close">
-          <span className="mdl2">{'\uE8BB'}</span>
+        <button type="button" className="titlebar-btn titlebar-close" onClick={() => controls.close()} aria-label="Close">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <line x1="1.5" y1="1.5" x2="8.5" y2="8.5" stroke="currentColor" strokeWidth="1.2" />
+            <line x1="8.5" y1="1.5" x2="1.5" y2="8.5" stroke="currentColor" strokeWidth="1.2" />
+          </svg>
         </button>
       </div>
     </div>

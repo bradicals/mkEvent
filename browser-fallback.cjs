@@ -1,27 +1,52 @@
 #!/usr/bin/env node
 
 /**
- * Browser-based event creation fallback for mkEvent.
- *
- * When the V4 REST API's POST /organizations/{org}/events route is unavailable
- * ("Unrecognized endpoint"), this script drives a headless Chromium through the
- * admin UI to create the event via the internal AJAX endpoint.
- *
- * Flow (mirrors clickbid-tests/tests/setup/event-setup.spec.ts Phase 0):
- *   1. Login at /admin/login.php
- *   2. Handle "Select Organization" page if it appears (super-user search path)
- *   3. Navigate to /butler/event-utilities.php to grab a CSRF token
- *   4. POST to /ajax/admin/organization/events.php with all event data
- *   5. Parse JSON response → return { ok, eventId, eventSlug, adminUrl, publicUrl }
+ * Browser fallback for mkEvent (two narrow jobs only):
+ *   1. `create-event`: headed 2FA login (e.g. cboca.io) + admin AJAX/wizard event
+ *      creation, saving session cookies for admin-http.cjs to apply setup over HTTP.
+ *   2. `post-create-activity`: public ticket credit-card browser checkout handoff
+ *      when Direct Stripe HTTP hits a reCAPTCHA gate.
  */
 
-const { fakerEN_US } = require('@faker-js/faker');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  toDateOnly,
+  adminSessionFileName,
+  mapWithConcurrency,
+  withRetry,
+  buildTicketPagePlans,
+  ticketPagePublicUrl,
+  resolveSelectionSelectable,
+  buildCheckoutPerson,
+  buildTicketPurchaseSeedData,
+  buildTicketPurchaseRequestData,
+  resolvePostCreatePurchaseTarget,
+  resolvePostCreatePurchaseTargetForOrdinal,
+  buildTicketPurchaseExecutionPlan,
+  assignDonationFlags,
+  resolveTicketPurchasePaymentSupport,
+  buildButlerCheckoutPlan,
+  buildButlerCheckoutPostData,
+  filterPostCreateAuctionItems,
+  filterPostCreateDonationItems,
+  buildAuctionActivityPools,
+  chooseBidderForAuctionItem,
+  buildTicketPageItemAttachmentPlans,
+} = require('./src/main/clickbid-helpers.cjs');
 
 // ponytail: MKEVENT_HEADED=1 shows the browser so a human can type a 2FA code.
-// Session cookies are saved per host so only the first login of a run prompts.
-const HEADED = Boolean(process.env.MKEVENT_HEADED);
-const LOG_DIR = process.env.MKEVENT_LOG_DIR || require('path').join(require('os').tmpdir(), 'mkEvent-logs');
-const sessionFileFor = (baseUrl) => require('path').join(LOG_DIR, `admin-session-${new URL(baseUrl).hostname}.json`);
+// Session cookies are saved per host + adminEmail so only the first login prompts.
+function isTruthyEnv(val) {
+  if (val === undefined || val === null || val === '') return false;
+  const normalized = String(val).trim().toLowerCase();
+  return normalized !== '0' && normalized !== 'false';
+}
+const HEADED = isTruthyEnv(process.env.MKEVENT_HEADED);
+const LOG_DIR = process.env.MKEVENT_LOG_DIR || path.join(os.tmpdir(), 'mkEvent-logs');
+const SESSION_DIR = process.env.MKEVENT_SESSION_DIR || LOG_DIR;
+const sessionFileFor = (baseUrl, adminEmail) => path.join(SESSION_DIR, adminSessionFileName(new URL(baseUrl).hostname, adminEmail));
 const API_TICKET_PURCHASE_CONCURRENCY = 4;
 // Browser/Stripe checkout purchases (credit card, and donation-bearing purchases
 // routed there) run in parallel up to this limit. Raised from 2 to 4 to cut
@@ -80,10 +105,6 @@ function requirePlaywright() {
   );
 }
 
-function toDateOnly(dateStr) {
-  return String(dateStr || '').trim().split(/[ T]/)[0] || '';
-}
-
 /**
  * Handle the "Select Organization" page that appears for multi-org/super users.
  *
@@ -128,226 +149,7 @@ async function maybeSelectOrganization(page, organizationId) {
 }
 
 
-async function switchToEvent(page, baseUrl, eventId) {
-  process.stderr.write(`[fallback] Switching session to new event ${eventId}...\n`);
-  await page.goto(`${baseUrl}/admin/event.php`, { waitUntil: 'domcontentloaded' });
-  const navPromise = page.waitForURL(/welcome\.php/, { timeout: 10000, waitUntil: 'domcontentloaded' });
-  await page.evaluate((targetEventId) => {
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.action = '/admin/event.php';
-    const input = document.createElement('input');
-    input.type = 'hidden';
-    input.name = 'event-id';
-    input.value = targetEventId;
-    form.appendChild(input);
-    document.body.appendChild(form);
-    form.submit();
-  }, String(eventId));
-  await navPromise;
-  process.stderr.write(`[fallback] Switched to event, URL: ${page.url()}\n`);
-}
-
-async function waitForAjax(page, action, timeout = 15000) {
-  await Promise.all([
-    page.waitForResponse(
-      (resp) => resp.url().includes('/ajax/') && resp.status() < 500,
-      { timeout },
-    ),
-    action(),
-  ]);
-}
-
-async function setSelectValue(page, selector, value) {
-  if (value === undefined || value === null || value === '') {
-    return { selector, skipped: true, reason: 'no value requested' };
-  }
-
-  const state = await page.evaluate((sel) => {
-    const field = document.querySelector(sel);
-    if (!field) return { exists: false };
-    return {
-      exists: true,
-      value: field.value,
-      disabled: Boolean(field.disabled),
-      options: Array.from(field.options || []).map((option) => option.value),
-    };
-  }, selector);
-
-  if (!state.exists) return { selector, skipped: true, reason: 'field not present' };
-  if (state.disabled) return { selector, skipped: true, reason: 'field disabled' };
-  const stringValue = String(value);
-  if (state.options.length && !state.options.includes(stringValue)) {
-    return { selector, skipped: true, reason: `option ${stringValue} not available` };
-  }
-  if (state.value === stringValue) {
-    return { selector, skipped: true, reason: 'already set', value: stringValue };
-  }
-
-  await waitForAjax(page, () => page.evaluate(({ sel, val }) => {
-    const field = document.querySelector(sel);
-    field.value = val;
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-  }, { sel: selector, val: stringValue }));
-
-  return { selector, applied: true, value: stringValue };
-}
-
-async function setInputValue(page, selector, value) {
-  if (value === undefined || value === null || value === '') {
-    return { selector, skipped: true, reason: 'no value requested' };
-  }
-
-  const state = await page.evaluate((sel) => {
-    const field = document.querySelector(sel);
-    if (!field) return { exists: false };
-    return { exists: true, value: field.value, disabled: Boolean(field.disabled) };
-  }, selector);
-
-  if (!state.exists) return { selector, skipped: true, reason: 'field not present' };
-  if (state.disabled) return { selector, skipped: true, reason: 'field disabled' };
-  const stringValue = String(value);
-  if (state.value === stringValue) {
-    return { selector, skipped: true, reason: 'already set', value: stringValue };
-  }
-
-  await waitForAjax(page, () => page.evaluate(({ sel, val }) => {
-    const field = document.querySelector(sel);
-    field.value = val;
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-    // Some admin inputs commit on blur rather than change (e.g. the fee fields),
-    // so fire blur/focusout too. Harmless for change-committed fields.
-    field.dispatchEvent(new Event('blur', { bubbles: true }));
-    field.dispatchEvent(new Event('focusout', { bubbles: true }));
-  }, { sel: selector, val: stringValue }));
-
-  return { selector, applied: true, value: stringValue };
-}
-
-async function stripeOnboardingPost(page, action) {
-  return page.evaluate(async (postAction) => {
-    const body = new URLSearchParams({ action: postAction });
-    const response = await fetch('/ajax/v3/stripe_onboarding.php', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: body.toString(),
-    });
-    const text = await response.text();
-    let json = null;
-    try {
-      json = JSON.parse(text);
-    } catch (_) {
-      json = { success: false, message: text };
-    }
-    return { status: response.status, body: json };
-  }, action);
-}
-
-// Ticket 7720: create a per-event custom "Other" payment type via ClickBid's
-// Laravel endpoint. In-page fetch so session cookies + the page's csrf meta
-// ride along (mirrors ClickBid's own admin fetch helper).
-async function postCustomPaymentType(page, eventSlug, name) {
-  return page.evaluate(async ({ slug, typeName }) => {
-    const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
-    const response = await fetch(`/app/public/admin/${slug}/custom-payment-types`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-CSRF-TOKEN': csrf,
-      },
-      body: JSON.stringify({ name: typeName }),
-    });
-    const text = await response.text();
-    let json = null;
-    try {
-      json = JSON.parse(text);
-    } catch (_) {
-      json = { success: false, message: text };
-    }
-    return { status: response.status, body: json };
-  }, { slug: eventSlug, typeName: name });
-}
-
-async function seedCustomPaymentTypes(page, eventSlug, names) {
-  const applied = [];
-  const warnings = [];
-  for (const name of (Array.isArray(names) ? names : [])) {
-    try {
-      const result = await postCustomPaymentType(page, eventSlug, name);
-      if (result.status < 400 && result.body?.success) {
-        applied.push({ setting: 'customPaymentTypes', applied: true, name, id: result.body?.custom_payment_type?.id });
-      } else {
-        warnings.push({ setting: 'customPaymentTypes', name, message: result.body?.message || `HTTP ${result.status}` });
-      }
-    } catch (error) {
-      warnings.push({ setting: 'customPaymentTypes', name, message: error.message });
-    }
-  }
-  return { applied, warnings };
-}
-
-async function assignExistingMerchantAccount(page) {
-  process.stderr.write('[fallback] Checking for existing Stripe merchant account...\n');
-  const check = await stripeOnboardingPost(page, 'check_existing_account');
-  if (check.status >= 400 || !check.body?.success) {
-    return {
-      selector: '#stripe-registration',
-      skipped: true,
-      action: 'check_existing_account',
-      reason: check.body?.message || `check failed with HTTP ${check.status}`,
-    };
-  }
-
-  if (!check.body.alreadyExists) {
-    return {
-      selector: '#stripe-registration',
-      skipped: true,
-      action: 'check_existing_account',
-      reason: 'no existing Stripe account found for this EIN',
-      check: { id: check.body.id, ein: check.body.ein, countryId: check.body.countryId },
-    };
-  }
-
-  process.stderr.write('[fallback] Assigning existing Stripe merchant account via AJAX...\n');
-  const assign = await stripeOnboardingPost(page, 'assign_existing_account');
-  if (assign.status >= 400 || !assign.body?.success) {
-    return {
-      selector: '#stripe-registration',
-      skipped: true,
-      action: 'assign_existing_account',
-      reason: assign.body?.message || `assign failed with HTTP ${assign.status}`,
-    };
-  }
-
-  return {
-    selector: '#stripe-registration',
-    applied: true,
-    action: 'assign_existing_account',
-    message: assign.body.message || 'Account has been updated',
-  };
-}
-
-async function resetMobileCheckin(page) {
-  const current = await page.evaluate(() => {
-    const field = document.querySelector('#onchange-mobile_checkin_start');
-    return field ? field.value : null;
-  });
-  if (current === null) return { selector: '.checkin_reset_btn', skipped: true, reason: 'mobile check-in field not present' };
-  if (current === '') return { selector: '.checkin_reset_btn', skipped: true, reason: 'already blank' };
-
-  await waitForAjax(page, () => page.evaluate(() => {
-    const button = document.querySelector('.checkin_reset_btn');
-    if (button) button.click();
-  }));
-  return { selector: '.checkin_reset_btn', applied: true };
-}
-
-async function waitForLoginOutcome(page, timeout = 30000) {
+async function waitForLoginOutcome(page, timeout = 30000, { headed = HEADED } = {}) {
   const urlPromise = page.waitForURL(
     /.*\/(select-organization|organizations|events|welcome)/,
     { timeout },
@@ -368,25 +170,34 @@ async function waitForLoginOutcome(page, timeout = 30000) {
   const twoFactorPromise = page.getByText(/enter token sent to/i).first()
     .waitFor({ state: 'visible', timeout })
     .then(async () => {
-      if (!HEADED) return { ok: false, message: '2FA code required. Set MKEVENT_HEADED=1 and enter the code in the browser window.' };
+      if (!headed) return { ok: false, message: '2FA code required. Set MKEVENT_HEADED=1 and enter the code in the browser window.' };
       process.stderr.write('[fallback] 2FA prompt shown - enter the code in the browser window (5 min)...\n');
       await page.waitForURL(/.*\/(select-organization|organizations|events|welcome)/, { timeout: 300000 });
       return { ok: true, url: page.url() };
     });
 
-  const result = await Promise.race([urlPromise, errorPromise, twoFactorPromise]);
+  const race = Promise.race([urlPromise, errorPromise, twoFactorPromise]);
+  // Silence rejections from whichever two branches lose the race (timeout or browser close).
+  urlPromise.catch(() => undefined);
+  errorPromise.catch(() => undefined);
+  twoFactorPromise.catch(() => undefined);
+  const result = await race;
   if (!result.ok) {
     throw new Error(`Admin login failed: ${result.message}`);
   }
   return result;
 }
 
-async function loginToAdminSession(page, payload) {
-  const sessionFile = sessionFileFor(payload.baseUrl);
-  try {
-    await page.context().addCookies(JSON.parse(require('fs').readFileSync(sessionFile, 'utf8')).cookies);
-    process.stderr.write('[fallback] Loaded saved admin session cookies\n');
-  } catch (_) {}
+async function loginToAdminSession(page, payload, { selectOrg = true, headed = HEADED } = {}) {
+  const sessionFile = sessionFileFor(payload.baseUrl, payload.adminEmail);
+  const legacySessionFile = sessionFileFor(payload.baseUrl);
+  const readableFile = fs.existsSync(sessionFile) ? sessionFile : (fs.existsSync(legacySessionFile) ? legacySessionFile : null);
+  if (readableFile) {
+    try {
+      await page.context().addCookies(JSON.parse(fs.readFileSync(readableFile, 'utf8')).cookies);
+      process.stderr.write('[fallback] Loaded saved admin session cookies\n');
+    } catch (_) {}
+  }
   process.stderr.write(`[fallback] Navigating to login: ${payload.baseUrl}/admin/login.php\n`);
   await page.goto(`${payload.baseUrl}/admin/login.php`, { waitUntil: 'domcontentloaded' });
   process.stderr.write(`[fallback] Login page URL: ${page.url()}\n`);
@@ -395,14 +206,21 @@ async function loginToAdminSession(page, payload) {
     await page.locator('#password').fill(payload.adminPassword);
     await page.locator('#login').click();
     process.stderr.write('[fallback] Login clicked, waiting for post-login navigation...\n');
-    await waitForLoginOutcome(page, 30000);
+    await waitForLoginOutcome(page, 30000, { headed });
   } else {
     process.stderr.write('[fallback] Saved session still valid, skipping login\n');
   }
-  try { await page.context().storageState({ path: sessionFile }); } catch (_) {}
+  try {
+    fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+    await page.context().storageState({ path: sessionFile });
+  } catch (err) {
+    process.stderr.write(`[fallback] Warning: could not save admin session cookies (${err.message})\n`);
+  }
   process.stderr.write(`[fallback] Post-login URL: ${page.url()}\n`);
-  await maybeSelectOrganization(page, payload.organizationId);
-  process.stderr.write(`[fallback] After org selection, URL: ${page.url()}\n`);
+  if (selectOrg) {
+    await maybeSelectOrganization(page, payload.organizationId);
+    process.stderr.write(`[fallback] After org selection, URL: ${page.url()}\n`);
+  }
 }
 
 async function ensureSessionEventContext(page, payload) {
@@ -420,664 +238,8 @@ async function ensureSessionEventContext(page, payload) {
   }
 }
 
-async function fetchCsrfTokenFromButler(page, payload) {
-  process.stderr.write('[fallback] Navigating to butler for CSRF token...\n');
-  await page.goto(`${payload.baseUrl}/butler/event-utilities.php`, { waitUntil: 'domcontentloaded' });
-  process.stderr.write(`[fallback] Butler page URL: ${page.url()}\n`);
-
-  const csrfToken = await page.evaluate(() => {
-    const meta = document.querySelector('meta[name="csrf-token"]');
-    return meta?.getAttribute('content') ?? '';
-  });
-
-  process.stderr.write(`[fallback] CSRF token: ${csrfToken ? csrfToken.slice(0, 8) + '...' : '(empty)'}\n`);
-
-  if (!csrfToken) {
-    throw new Error('Could not find CSRF token on butler page. The admin session may not have been established correctly.');
-  }
-  return csrfToken;
-}
-
-async function applyAuctionSettings(page, baseUrl, eventId, eventSlug, settings) {
-  const requested = settings || {};
-  if (requested.enabled === false) {
-    return { applied: [], skipped: [{ section: 'auctionSettings', reason: 'disabled' }], warnings: [] };
-  }
-
-  const applied = [];
-  const skipped = [];
-  const warnings = [];
-  const record = (result) => {
-    if (!result) return;
-    if (result.applied) applied.push(result);
-    else skipped.push(result);
-  };
-
-  await switchToEvent(page, baseUrl, eventId);
-  process.stderr.write('[fallback] Navigating to auction settings...\n');
-  await page.goto(`${baseUrl}/admin/auction_settings.php?expand=payments`, { waitUntil: 'domcontentloaded' });
-
-  if (requested.useExistingMerchantAccount !== false) {
-    try {
-      record(await assignExistingMerchantAccount(page));
-      await page.goto(`${baseUrl}/admin/auction_settings.php?expand=payments`, { waitUntil: 'domcontentloaded' });
-    } catch (error) {
-      warnings.push({ setting: 'useExistingMerchantAccount', message: error.message });
-    }
-  }
-
-  const boolValue = (value) => value ? '1' : '0';
-  const settingsMap = [
-    ['#onchange-max_bidding', boolValue(requested.maxBidding)],
-    ['#onchange-show_register', boolValue(requested.allowBidderRegistration)],
-    ['#onchange-enable_ttr', boolValue(requested.enableTextToRegister)],
-    ['#onchange-require_address', boolValue(requested.requireAddress)],
-    ['#onchange-require_cc', boolValue(requested.requireCreditCard)],
-    ['#onchange-cc_fee_optout', boolValue(requested.allowAdminFeeOptOut)],
-    ['#enable-crypto', boolValue(requested.enableCrypto)],
-    ['#enable-link', boolValue(requested.enableLink)],
-  ];
-
-  for (const [selector, value] of settingsMap) {
-    try {
-      record(await setSelectValue(page, selector, value));
-    } catch (error) {
-      warnings.push({ selector, message: error.message });
-    }
-  }
-
-  if (requested.resetMobileCheckin !== false) {
-    try {
-      record(await resetMobileCheckin(page));
-    } catch (error) {
-      warnings.push({ selector: '.checkin_reset_btn', message: error.message });
-    }
-  }
-
-  if (requested.startingBidderNumber) {
-    try {
-      record(await setInputValue(page, '#onchange-start_bidder_number', requested.startingBidderNumber));
-    } catch (error) {
-      warnings.push({ selector: '#onchange-start_bidder_number', message: error.message });
-    }
-  }
-
-  if (requested.adminFeePercent) {
-    try {
-      record(await setInputValue(page, '[name="cc_fees"]', requested.adminFeePercent));
-    } catch (error) {
-      warnings.push({ selector: '[name="cc_fees"]', message: error.message });
-    }
-  }
-
-  if (requested.adminFeeDescription) {
-    try {
-      record(await setInputValue(page, '[name="cc_fee_description"]', requested.adminFeeDescription));
-    } catch (error) {
-      warnings.push({ selector: '[name="cc_fee_description"]', message: error.message });
-    }
-  }
-
-  if (Array.isArray(requested.customPaymentTypes) && requested.customPaymentTypes.length) {
-    const seeded = await seedCustomPaymentTypes(page, eventSlug, requested.customPaymentTypes);
-    seeded.applied.forEach(record);
-    warnings.push(...seeded.warnings);
-  }
-
-  process.stderr.write(`[fallback] Auction settings applied=${applied.length}, skipped=${skipped.length}, warnings=${warnings.length}\n`);
-  return { applied, skipped, warnings };
-}
-
-function buildTicketPagePlans(ticketPages) {
-  const pages = Array.isArray(ticketPages?.pages) ? ticketPages.pages : [];
-  const seen = new Set();
-
-  return pages.map((page, index) => {
-    const requested = String(page?.formName || '').trim();
-    let targetFormName = requested;
-
-    if (!targetFormName || seen.has(targetFormName)) {
-      let suffix = index + 1;
-      targetFormName = index === 0 ? 'tix' : `tix_${suffix}`;
-      while (seen.has(targetFormName)) {
-        suffix += 1;
-        targetFormName = `tix_${suffix}`;
-      }
-    }
-
-    seen.add(targetFormName);
-    return {
-      index,
-      page,
-      initialFormName: null,
-      targetFormName,
-    };
-  });
-}
-
-function ticketPagePublicUrl(baseUrl, eventSlug, formName) {
-  const slug = String(eventSlug || '').trim();
-  if (!slug || !baseUrl) return '';
-  try {
-    const parsed = new URL(String(baseUrl).replace(/\/$/, ''));
-    parsed.hostname = `${slug}.${parsed.hostname}`;
-    parsed.pathname = formName && formName !== 'tix' ? `/${String(formName).replace(/^\/+/, '')}` : '/';
-    parsed.search = '';
-    parsed.hash = '';
-    return String(parsed).replace(/\/$/, '');
-  } catch (_) {
-    return '';
-  }
-}
-
-async function setBlurValue(page, selector, value, responseSubstring) {
-  if (value === undefined || value === null) {
-    return { selector, skipped: true, reason: 'no value requested' };
-  }
-
-  const state = await page.evaluate((sel) => {
-    const field = document.querySelector(sel);
-    if (!field) return { exists: false };
-    return {
-      exists: true,
-      value: field.value,
-      disabled: Boolean(field.disabled),
-    };
-  }, selector);
-
-  if (!state.exists) return { selector, skipped: true, reason: 'field not present' };
-  if (state.disabled) return { selector, skipped: true, reason: 'field disabled' };
-
-  const stringValue = String(value);
-  if (state.value === stringValue) {
-    return { selector, skipped: true, reason: 'already set', value: stringValue };
-  }
-
-  await Promise.all([
-    page.waitForResponse(
-      (resp) =>
-        resp.url().includes('/ajax/') &&
-        (!responseSubstring || resp.url().includes(responseSubstring)) &&
-        resp.status() < 500,
-      { timeout: 15000 },
-    ),
-    page.evaluate(({ sel, val }) => {
-      const field = document.querySelector(sel);
-      if (!field) return;
-      field.value = val;
-      const $ = window.$;
-      if ($) $(field).blur();
-      else field.blur();
-    }, { sel: selector, val: stringValue }),
-  ]);
-
-  return { selector, applied: true, value: stringValue };
-}
-
-async function createNewTicketPage(page, baseUrl) {
-  await page.goto(`${baseUrl}/admin/manage_tickets.php`, { waitUntil: 'domcontentloaded' });
-
-  await Promise.all([
-    page.waitForURL(/modify_tickets\.php\?form_name=/, { timeout: 15000, waitUntil: 'domcontentloaded' }),
-    page.getByRole('button', { name: 'Create New Ticket Page' }).click(),
-  ]);
-
-  const url = new URL(page.url());
-  const formName = url.searchParams.get('form_name');
-  if (!formName) {
-    throw new Error('Could not determine created ticket form name from redirect URL.');
-  }
-  return formName;
-}
-
-async function renameTicketPage(page, baseUrl, currentFormName, targetFormName) {
-  if (!targetFormName || currentFormName === targetFormName) {
-    return { formName: currentFormName, skipped: true, reason: 'already named' };
-  }
-
-  await page.goto(`${baseUrl}/admin/ticket_form.php?form_name=${encodeURIComponent(currentFormName)}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('#onblur-form_name', { state: 'visible', timeout: 10000 });
-  await page.locator('#onblur-form_name').fill(targetFormName);
-
-  await Promise.all([
-    page.waitForResponse(
-      (resp) => resp.url().includes('post_ticket_form.php') && resp.status() === 200,
-      { timeout: 15000 },
-    ),
-    page.locator('#onblur-form_name').blur(),
-  ]);
-
-  const confirmOk = page.locator('#confirmOverlay').getByRole('link', { name: 'Ok' });
-  if (await confirmOk.count()) {
-    await confirmOk.click();
-    await page.waitForURL(new RegExp(`form_name=${encodeURIComponent(targetFormName)}`), { timeout: 15000 });
-  }
-
-  return { formName: targetFormName, applied: true };
-}
-
-async function createTicketRecord(page, selectorMap) {
-  const {
-    addButtonName,
-    formVisibleSelector,
-    saveResponseSubstring,
-    fields,
-    completeButtonName,
-  } = selectorMap;
-
-  await page.getByRole('button', { name: addButtonName }).click();
-  await page.waitForSelector(formVisibleSelector, { state: 'visible', timeout: 10000 });
-
-  const [saveResponse] = await Promise.all([
-    page.waitForResponse(
-      (resp) => resp.url().includes(saveResponseSubstring) && resp.status() === 200,
-      { timeout: 15000 },
-    ),
-    page.evaluate((fieldEntries) => {
-      const $ = window.$;
-      for (const [selector, value] of fieldEntries) {
-        const field = document.querySelector(selector);
-        if (field) field.value = value;
-      }
-      const firstSelector = fieldEntries[0]?.[0];
-      const firstField = firstSelector ? document.querySelector(firstSelector) : null;
-      if (!firstField) return;
-      if ($) $(firstField).blur();
-      else firstField.blur();
-    }, Object.entries(fields)),
-  ]);
-  const saveResult = await saveResponse.json().catch(() => null);
-
-  await page.getByRole('button', { name: completeButtonName }).click();
-  await page.waitForSelector('#all_tickets_wrapper', { state: 'visible', timeout: 10000 });
-  return saveResult;
-}
-
-function extractCreatedTicketId(saveResult) {
-  if (!saveResult) return null;
-  const ticket = Array.isArray(saveResult.ticket) ? saveResult.ticket[0] : saveResult.ticket;
-  return ticket?.id ? String(ticket.id) : null;
-}
-
-async function postAdminForm(page, url, payload, extraHeaders = {}) {
-  return page.evaluate(async ({ targetUrl, body, headers }) => {
-    const response = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-        ...(headers || {}),
-      },
-      body: new URLSearchParams(body).toString(),
-    });
-    const text = await response.text();
-    let json;
-    try {
-      json = JSON.parse(text);
-    } catch (_) {
-      json = { success: false, message: text };
-    }
-    return { status: response.status, body: json };
-  }, { targetUrl: url, body: payload, headers: extraHeaders });
-}
-
-async function saveCustomQuestion(page, targetType, targetId, question) {
-  const questionText = String(question?.question || '').trim();
-  if (!questionText) return null;
-
-  const saveField = async (field, value, questionId = 0) => {
-    const result = await postAdminForm(page, '/ajax/admin/custom-questions.php', {
-      action: 'save-custom-question',
-      targetId: String(targetId),
-      targetType,
-      questionId: String(questionId),
-      field,
-      value: String(value),
-    });
-    if (result.status >= 400 || !result.body?.success) {
-      throw new Error(result.body?.message || `Custom question save failed for ${field}`);
-    }
-    return result.body;
-  };
-
-  const created = await saveField('question', questionText, 0);
-  const questionId = created.id;
-  if (!questionId) {
-    throw new Error(`Custom question "${questionText}" did not return an ID.`);
-  }
-
-  const normalizedType = question?.type === 'dropdown' ? 'pick_list' : 'text';
-  const normalizedShowOn = targetType === 'underwriting-ticket'
-    ? 'ticket'
-    : (question?.showOn === 'guest' ? 'guest' : 'ticket');
-  const normalizedRequired = normalizedShowOn === 'guest' ? '0' : (question?.required ? '1' : '0');
-  const normalizedActive = question?.isActive === false ? '0' : '1';
-
-  if (normalizedType !== 'pick_list') await saveField('type', normalizedType, questionId);
-  if (normalizedShowOn !== 'ticket') await saveField('show_on', normalizedShowOn, questionId);
-  if (normalizedRequired !== '0') await saveField('is_required', normalizedRequired, questionId);
-  if (normalizedActive !== '1') await saveField('is_active', normalizedActive, questionId);
-
-  if (normalizedType === 'pick_list') {
-    for (const answer of Array.isArray(question?.answers) ? question.answers : []) {
-      const answerText = String(answer || '').trim();
-      if (!answerText) continue;
-      const optionResult = await postAdminForm(page, '/ajax/admin/custom-questions.php', {
-        action: 'save-pick-list-option',
-        questionId: String(questionId),
-        id: '0',
-        answer: answerText,
-      });
-      if (optionResult.status >= 400 || !optionResult.body?.success) {
-        throw new Error(optionResult.body?.message || `Pick-list option save failed for "${answerText}"`);
-      }
-    }
-  }
-
-  return { id: questionId, question: questionText, type: normalizedType, showOn: normalizedShowOn };
-}
-
-function resolveSelectionSelectable(selection, createdTargets, ticketFormId) {
-  const showOnType = selection?.showOnType;
-  if (!showOnType || showOnType === 'ticket-form') {
-    return { id: String(ticketFormId), type: 'ticket-form', label: 'All', warning: null };
-  }
-
-  const showOnIndex = Math.max(0, Number(selection?.showOnIndex) || 0);
-  const targetGroup = showOnType === 'individual-ticket'
-    ? createdTargets?.individual
-    : showOnType === 'sponsor-ticket'
-      ? createdTargets?.sponsor
-      : null;
-  const resolvedTarget = Array.isArray(targetGroup) ? targetGroup[showOnIndex] : null;
-
-  if (!resolvedTarget?.id) {
-    return {
-      id: String(ticketFormId),
-      type: 'ticket-form',
-      label: 'All',
-      warning: `Selection target "${showOnType}:${showOnIndex}" was not found. Falling back to All.`,
-    };
-  }
-
-  return {
-    id: String(resolvedTarget.id),
-    type: showOnType,
-    label: `${resolvedTarget.name || 'Selection target'}${showOnType === 'individual-ticket' ? ' (Individual)' : ' (Sponsor)'}`,
-    warning: null,
-  };
-}
-
-async function saveSelection(page, ticketFormId, selection, selectable) {
-  const choice = String(selection?.name || '').trim();
-  if (!choice) return null;
-
-  const result = await postAdminForm(page, '/ajax/admin/modify-tickets.php', {
-    action: 'save-meal-choice',
-    id: '0',
-    ticket_form_id: String(ticketFormId),
-    choice,
-    description: String(selection?.description || ''),
-    selectable_id: String(selectable.id),
-    selectable_type: selectable.type,
-  });
-
-  if (result.status >= 400 || !result.body?.success) {
-    throw new Error(result.body?.message || `Selection save failed for "${choice}"`);
-  }
-
-  return result.body?.selection || null;
-}
-
-async function applyTicketPageSettings(page, baseUrl, formName, ticketPage) {
-  const settings = ticketPage?.settings || {};
-  await page.goto(`${baseUrl}/admin/ticket_form.php?form_name=${encodeURIComponent(formName)}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('#onblur-form_title', { state: 'visible', timeout: 10000 });
-
-  const applied = [];
-  const skipped = [];
-  const warnings = [];
-
-  const record = (result) => {
-    if (!result) return;
-    if (result.applied) applied.push(result);
-    else skipped.push(result);
-  };
-
-  const settingCalls = [
-    () => setBlurValue(page, '#onblur-form_title', ticketPage?.displayName || formName, 'post_ticket_form.php'),
-    () => setSelectValue(page, '#onchange-no_link', settings.allowGuestUpdates ? '1' : '0'),
-    () => setSelectValue(page, '#onchange-credit_card', settings.creditCard ? '1' : '0'),
-    () => setSelectValue(page, '#onchange-send_invoice', settings.sendInvoice ? '1' : '0'),
-    () => setSelectValue(page, '#onchange-cash', settings.cash ? '1' : '0'),
-    () => setSelectValue(page, '#onchange-check_book', settings.check ? '1' : '0'),
-    () => setSelectValue(page, '#onchange-show_qr_code', settings.showQrCode ? '1' : '0'),
-  ];
-
-  for (const call of settingCalls) {
-    try {
-      record(await call());
-    } catch (error) {
-      warnings.push({ message: error.message });
-    }
-  }
-
-  return { applied, skipped, warnings };
-}
-
-function collectTicketPageWarnings(pageConfig, formName) {
-  const warnings = [];
-  const pageCustomQuestions = Array.isArray(pageConfig?.pageCustomQuestions) ? pageConfig.pageCustomQuestions : [];
-
-  if (pageCustomQuestions.length > 0) {
-    warnings.push({ formName, feature: 'pageCustomQuestions', message: 'Page-level custom questions are not wired yet.' });
-  }
-
-  return warnings;
-}
-
-const CHECKOUT_PERSON_POOL_SIZE = 2000;
-let checkoutPersonPool = null;
-const PUBLIC_TICKET_FORM_CACHE = new Map();
-
-function getCheckoutPersonPool() {
-  if (!checkoutPersonPool) {
-    checkoutPersonPool = buildCheckoutPersonPool(CHECKOUT_PERSON_POOL_SIZE);
-  }
-  return checkoutPersonPool;
-}
-
-function createCheckoutFaker(seed) {
-  const faker = fakerEN_US;
-  faker.seed(seed);
-  return faker;
-}
-
-function buildCheckoutPersonPool(size) {
-  const pool = [];
-  const usedNames = new Set();
-  for (let index = 0; index < size; index += 1) {
-    const faker = createCheckoutFaker(10000 + index);
-    let firstName = faker.person.firstName();
-    let lastName = faker.person.lastName();
-    let fullName = `${firstName} ${lastName}`;
-    if (usedNames.has(fullName)) {
-      const middleInitial = String.fromCharCode(65 + (index % 26));
-      firstName = `${firstName} ${middleInitial}.`;
-      fullName = `${firstName} ${lastName}`;
-    }
-    usedNames.add(fullName);
-
-    const address = faker.location.streetAddress();
-    const localPart = `${firstName}.${lastName}.${index}`
-      .replace(/[^a-zA-Z0-9.]/g, '')
-      .replace(/\.{2,}/g, '.')
-      .replace(/^\.+|\.+$/g, '')
-      .toLowerCase();
-    pool.push({
-      firstName,
-      lastName,
-      // Use SendGrid's official sink domain so ClickBid's SendGrid /validate-email
-      // accepts it (example.com returns isValid=false and gets cleared) while
-      // outbound test emails are safely discarded without bouncing.
-      email: `${localPart}@sink.sendgrid.net`,
-      phone: faker.helpers.replaceSymbols('555#######'),
-      address,
-      city: faker.location.city(),
-      state: faker.location.state(),
-      postalCode: faker.location.zipCode('#####'),
-    });
-  }
-  return pool;
-}
-
-function buildCheckoutPerson(index) {
-  const pool = getCheckoutPersonPool();
-  const normalizedIndex = Math.max(0, Number(index) || 0);
-  const fromPool = pool[normalizedIndex % pool.length];
-  const cycleIndex = Math.floor(normalizedIndex / pool.length);
-  if (cycleIndex === 0) {
-    return { ...fromPool };
-  }
-
-  return {
-    ...fromPool,
-    firstName: `${fromPool.firstName} ${String.fromCharCode(65 + ((cycleIndex - 1) % 26))}.${cycleIndex > 26 ? cycleIndex : ''}`,
-    email: fromPool.email.replace('@', `.${cycleIndex}@`),
-  };
-}
-
-function publicTicketFormCacheKey(baseUrl, eventSlug, formName) {
-  return `${String(baseUrl || '').replace(/\/$/, '')}::${String(eventSlug || '').trim()}::${String(formName || 'tix').trim() || 'tix'}`;
-}
-
-function cloneJson(value) {
-  return value == null ? value : JSON.parse(JSON.stringify(value));
-}
-
-async function mapWithConcurrency(items, concurrency, worker) {
-  const list = Array.isArray(items) ? items : [];
-  const limit = Math.max(1, Math.min(list.length || 1, Number(concurrency) || 1));
-  const results = new Array(list.length);
-  let nextIndex = 0;
-
-  const runWorker = async () => {
-    while (true) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      if (currentIndex >= list.length) return;
-      results[currentIndex] = await worker(list[currentIndex], currentIndex);
-    }
-  };
-
-  await Promise.all(Array.from({ length: limit }, () => runWorker()));
-  return results;
-}
-
-// Run an async operation with bounded retries. `attempts` is the total number of
-// tries (1 initial + retries). Used for flaky browser/Stripe checkout steps where
-// a single slow response (modal/navigation timeout) should not fail the whole
-// purchase. `shouldRetry(error)` can veto a retry for non-transient failures.
-async function withRetry(fn, { attempts = 3, shouldRetry = () => true, onRetry } = {}) {
-  let lastError;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      return await fn(attempt);
-    } catch (error) {
-      lastError = error;
-      if (attempt < attempts && shouldRetry(error)) {
-        if (typeof onRetry === 'function') onRetry(error, attempt);
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError;
-}
-
 function elapsedSeconds(startedAt) {
   return ((Date.now() - startedAt) / 1000).toFixed(1);
-}
-
-function buildTicketPurchaseSeedData(postCreateActivity, resolvedTarget, purchaseOrdinal = 0) {
-  const purchase = postCreateActivity.ticketPurchases;
-  const seedBase = (purchaseOrdinal * 37) + (Number(resolvedTarget.targetIndex) * 11);
-  const purchaser = buildCheckoutPerson(seedBase);
-  const purchaseType = purchaseTypeForTarget(resolvedTarget.targetType);
-  const unitCount = Math.max(1, Number(purchase.quantity) || 1);
-  const ticketsPerUnit = Math.max(1, Number(resolvedTarget.targetConfig?.ticketsPerPurchase) || 1);
-  const expectedGuests = purchaseType === 'underwriting' ? 0 : Math.max(0, ticketsPerUnit * unitCount);
-  const guestSeeds = [];
-  for (let index = 0; index < expectedGuests; index += 1) {
-    guestSeeds.push(index === 0 ? { ...purchaser } : buildCheckoutPerson(seedBase + index));
-  }
-  return {
-    seedBase,
-    purchaser,
-    purchaseType,
-    unitCount,
-    ticketsPerUnit,
-    expectedGuests,
-    guestSeeds,
-  };
-}
-
-function buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount, donationOption = null) {
-  const purchaseObj = {
-    ...cloneJson(snapshotTarget.dataset),
-    current: String(snapshotTarget.purchaseType === 'underwriting' ? 1 : unitCount),
-    questions: cloneJson(snapshotTarget.questions || []),
-  };
-
-  const purchases = [purchaseObj];
-  let donationAmount = 0;
-  if (donationOption && donationOption.dataset && Number(donationOption.amount) > 0) {
-    donationAmount = Math.round(Number(donationOption.amount) * 100) / 100;
-    purchases.push({
-      ...cloneJson(donationOption.dataset),
-      current: String(donationAmount),
-      questions: cloneJson(donationOption.questions || []),
-    });
-  }
-
-  const guests = guestSeeds.map((guest) => ({
-    firstName: guest.firstName,
-    lastName: guest.lastName,
-    email: guest.email,
-    phone: guest.phone,
-    ticketType: snapshotTarget.dataset.type,
-    ticketId: snapshotTarget.dataset.id,
-    questions: [],
-  }));
-
-  const unitPrice = parseFloat(snapshotTarget.dataset.price) || 0;
-  const total = Math.round(((unitPrice * Number(purchaseObj.current)) + donationAmount) * 100) / 100;
-
-  return {
-    registrant: {
-      company: null,
-      firstName: purchaser.firstName,
-      lastName: purchaser.lastName,
-      email: purchaser.email,
-      phone: purchaser.phone,
-      address: purchaser.address,
-      address2: '',
-      city: purchaser.city,
-      state: purchaser.state,
-      postalCode: purchaser.postalCode,
-      country: 'US',
-    },
-    copyGuestIndex: guests.length > 0 ? 0 : -1,
-    purchases,
-    guests,
-    adminFeeOptOut: false,
-    adminDiscount: 0,
-    total,
-    paymentMethod: paymentMethodId,
-    paymentIntentId: false,
-    saveCard: false,
-    rsvp: false,
-  };
 }
 
 async function acceptCookieBannerIfPresent(page) {
@@ -1085,28 +247,6 @@ async function acceptCookieBannerIfPresent(page) {
   if (await acceptButton.isVisible({ timeout: 2000 }).catch(() => false)) {
     await acceptButton.click().catch(() => undefined);
   }
-}
-
-async function gotoPublicTicketPage(page, baseUrl, eventSlug, formName) {
-  const formToUse = formName || 'tix';
-  const adminModifyUrl = `${baseUrl}/admin/modify_tickets.php?form_name=${encodeURIComponent(formToUse)}`;
-  process.stderr.write(`[fallback] Resolving public ticket URL via admin: ${adminModifyUrl}\n`);
-  await page.goto(adminModifyUrl, { waitUntil: 'domcontentloaded' });
-
-  const launchLink = page.getByRole('link', { name: /Launch Ticket Page/i }).first();
-  await launchLink.waitFor({ state: 'attached', timeout: 10000 });
-  const href = await launchLink.getAttribute('href');
-  if (!href) {
-    throw new Error('Launch Ticket Page link has no href attribute on the admin Modify Tickets page.');
-  }
-  const resolvedUrl = new URL(href, baseUrl).toString();
-  process.stderr.write(`[fallback] Launch Ticket Page resolved to: ${resolvedUrl}\n`);
-
-  await page.goto(resolvedUrl, { waitUntil: 'load' });
-  await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
-  process.stderr.write(`[fallback] Public ticket page landed at: ${page.url()}\n`);
-  await acceptCookieBannerIfPresent(page);
-  return page.url();
 }
 
 async function gotoResolvedPublicTicketPage(page, publicUrl) {
@@ -1118,8 +258,6 @@ async function gotoResolvedPublicTicketPage(page, publicUrl) {
   process.stderr.write(`[fallback] Public ticket checkout landed at: ${page.url()}\n`);
   await acceptCookieBannerIfPresent(page);
 }
-
-const PUBLIC_TICKET_FORM_INFLIGHT = new Map();
 
 function shouldBlockNonEssentialResource(urlStr, resourceType) {
   const type = String(resourceType || '').toLowerCase();
@@ -1144,9 +282,12 @@ function shouldBlockNonEssentialResource(urlStr, resourceType) {
   return false;
 }
 
-async function createReusableCheckoutWorkerPool(referencePage, size, { blockNonEssential = true } = {}) {
-  const currentContext = referencePage.context();
-  const browser = typeof currentContext.browser === 'function' ? currentContext.browser() : null;
+async function createReusableCheckoutWorkerPool(browserOrPage, size, { blockNonEssential = true } = {}) {
+  const browser = typeof browserOrPage?.newContext === 'function'
+    ? browserOrPage
+    : (typeof browserOrPage?.context === 'function' && typeof browserOrPage.context()?.browser === 'function'
+      ? browserOrPage.context().browser()
+      : null);
   if (!browser || typeof browser.newContext !== 'function') {
     return null;
   }
@@ -1154,120 +295,60 @@ async function createReusableCheckoutWorkerPool(referencePage, size, { blockNonE
   const idle = [];
   const all = [];
   const waiters = [];
+  let closed = false;
 
-  for (let i = 0; i < slotCount; i += 1) {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    if (blockNonEssential && typeof context.route === 'function') {
-      await context.route('**/*', (route) => {
-        const req = route.request();
-        if (shouldBlockNonEssentialResource(req.url(), req.resourceType())) {
-          return route.abort();
-        }
-        return route.continue();
-      });
+  try {
+    for (let i = 0; i < slotCount; i += 1) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      if (blockNonEssential && typeof context.route === 'function') {
+        await context.route('**/*', (route) => {
+          const req = route.request();
+          if (shouldBlockNonEssentialResource(req.url(), req.resourceType())) {
+            return route.abort();
+          }
+          return route.continue();
+        });
+      }
+      const page = await context.newPage();
+      const slot = { context, page };
+      idle.push(slot);
+      all.push(slot);
     }
-    const page = await context.newPage();
-    const slot = { context, page };
-    idle.push(slot);
-    all.push(slot);
+  } catch (err) {
+    await Promise.all(all.map((slot) => slot.context.close().catch(() => undefined)));
+    throw err;
   }
 
   return {
     async acquire() {
+      if (closed) throw new Error('Checkout worker pool is closed.');
       const slot = idle.length > 0
         ? idle.pop()
-        : await new Promise((resolve) => waiters.push(resolve));
+        : await new Promise((resolve, reject) => waiters.push({ resolve, reject }));
       if (typeof slot.context.clearCookies === 'function') {
         await slot.context.clearCookies().catch(() => undefined);
+      }
+      if (typeof slot.page.url === 'function' && slot.page.url() !== 'about:blank' && typeof slot.page.goto === 'function') {
+        await slot.page.goto('about:blank').catch(() => undefined);
       }
       return slot;
     },
     release(slot) {
+      if (closed) return;
       if (waiters.length > 0) {
-        waiters.shift()(slot);
+        waiters.shift().resolve(slot);
       } else {
         idle.push(slot);
       }
     },
     async close() {
+      closed = true;
+      while (waiters.length > 0) {
+        waiters.shift().reject(new Error('Checkout worker pool closed.'));
+      }
       await Promise.all(all.map((slot) => slot.context.close().catch(() => undefined)));
     },
   };
-}
-
-async function getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName) {
-  const cacheKey = publicTicketFormCacheKey(baseUrl, eventSlug, formName);
-  if (PUBLIC_TICKET_FORM_CACHE.has(cacheKey)) {
-    return cloneJson(PUBLIC_TICKET_FORM_CACHE.get(cacheKey));
-  }
-  if (PUBLIC_TICKET_FORM_INFLIGHT.has(cacheKey)) {
-    const shared = await PUBLIC_TICKET_FORM_INFLIGHT.get(cacheKey);
-    return cloneJson(shared);
-  }
-
-  const inflight = (async () => {
-    const publicUrl = await gotoPublicTicketPage(page, baseUrl, eventSlug, formName);
-    const snapshot = await page.evaluate(() => {
-      const stripePaymentForm = document.querySelector('#stripe-payment-form');
-      const extractQuestions = (scope) => {
-        if (!scope) return [];
-        return Array.from(scope.querySelectorAll('.custom-question, .custom-question-response')).flatMap((question) => {
-          const questionId = question.dataset.id;
-          if (!questionId) return [];
-          let answer = '';
-          if (question.tagName === 'SELECT') {
-            const option = Array.from(question.options || []).find((entry) => entry.value && entry.value.trim());
-            answer = option ? option.value : '';
-          } else {
-            answer = 'QA Automation';
-          }
-          return answer ? [{ questionId, answer }] : [];
-        });
-      };
-
-      const buildTarget = (element, purchaseType) => ({
-        purchaseType,
-        dataset: { ...element.dataset },
-        questions: extractQuestions(element.closest('.ticket-container')),
-      });
-
-      return {
-        organizationId: stripePaymentForm?.dataset.organizationId || '',
-        eventId: stripePaymentForm?.dataset.eventId || '',
-        targets: {
-          individual: Array.from(document.querySelectorAll('.counter'))
-            .filter((counter) => counter.dataset.type === 'individual')
-            .map((counter) => buildTarget(counter, 'individual')),
-          sponsor: Array.from(document.querySelectorAll('.counter'))
-            .filter((counter) => counter.dataset.type === 'sponsor')
-            .map((counter) => buildTarget(counter, 'sponsor')),
-          underwriting: Array.from(document.querySelectorAll('.underwriting-ticket-checkbox'))
-            .map((checkbox) => buildTarget(checkbox, 'underwriting')),
-        },
-        donations: Array.from(document.querySelectorAll('.donation-amount')).map((input) => ({
-          dataset: { ...input.dataset },
-          questions: extractQuestions(input.closest('.ticket-container')),
-        })),
-        hasDonationSection: Boolean(document.querySelector(
-          'section.donation .ticket-container, section.donation .donation-amount, .page.donation .ticket-container, .page.donation .donation-amount'
-        )),
-      };
-    });
-
-    if (!snapshot.organizationId || !snapshot.eventId) {
-      throw new Error(`Could not resolve Stripe ticket form metadata for ${formName || 'tix'}.`);
-    }
-
-    snapshot.publicUrl = publicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName);
-    PUBLIC_TICKET_FORM_CACHE.set(cacheKey, snapshot);
-    return snapshot;
-  })().finally(() => {
-    PUBLIC_TICKET_FORM_INFLIGHT.delete(cacheKey);
-  });
-
-  PUBLIC_TICKET_FORM_INFLIGHT.set(cacheKey, inflight);
-  const resolved = await inflight;
-  return cloneJson(resolved);
 }
 
 // Map the historic label argument to the stable data-target value used in the
@@ -1607,12 +688,15 @@ async function solveRecaptcha(page, {
   }
   try {
     // Stop waiting for a checkbox as soon as the checkout succeeds without one.
-    const anchorElement = await Promise.race([
-      page.waitForSelector(RECAPTCHA_ANCHOR_FRAME, { timeout: 10000 }),
-      page.waitForURL(/confirmation/, { timeout: 10000 }).then(() => null),
-    ]).catch(() => null);
+    const anchorPromise = page.waitForSelector(RECAPTCHA_ANCHOR_FRAME, { timeout: 10000 });
+    const confirmPromise = page.waitForURL(/confirmation/, { timeout: 10000 }).then(() => null);
+    const race = Promise.race([anchorPromise, confirmPromise]);
+    anchorPromise.catch(() => null);
+    confirmPromise.catch(() => null);
+    const anchorElement = await race.catch(() => null);
     if (!anchorElement) return false;
     const anchorFrame = await anchorElement.contentFrame();
+    if (!anchorFrame) return false;
     // A click sent just after the box appears can be delivered to the page instead of the box's
     // frame, so the box never sees it. If nothing happened, click it once more.
     let challengeElement = null;
@@ -1625,6 +709,7 @@ async function solveRecaptcha(page, {
     }
     if (!challengeElement) return await recaptchaIsSolved(anchorFrame);
     const challenge = await challengeElement.contentFrame();
+    if (!challenge) return await recaptchaIsSolved(anchorFrame);
     const tileLocator = challenge.locator('.rc-imageselect-tile');
 
     const solveStamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -1757,712 +842,15 @@ async function completeTicketCheckout(page, { interactiveRecaptcha = false, logD
     if (await solveRecaptcha(page)) {
       // The page wants the whole submit again: Submit reopens the confirmation dialog, and its
       // Checkout button is what sends the payment with the solved captcha.
-      if (await openConfirmationModal(page).catch(() => false)) {
-        await page.locator('.confirm-checkout').click({ timeout: 5000 }).catch(() => {});
+      const reopened = await openConfirmationModal(page, logDir);
+      if (!reopened) {
+        throw new Error('Checkout confirmation modal did not reopen after reCAPTCHA.');
       }
+      await page.locator('.confirm-checkout').click({ timeout: 5000 });
     }
   }
   await page.waitForURL(/confirmation/, { timeout: interactiveRecaptcha ? 120000 : 30000 });
   await page.getByRole('heading', { name: 'Thank You' }).waitFor({ state: 'visible', timeout: 15000 });
-}
-
-function resolvePostCreatePurchaseTarget(postCreateActivity, ticketPages) {
-  const pages = Array.isArray(ticketPages?.pages) ? ticketPages.pages : [];
-  const purchase = postCreateActivity?.ticketPurchases || {};
-  const pageIndex = Math.max(0, Number(purchase.pageIndex) || 0);
-  const pageConfig = pages[pageIndex] || pages[0] || null;
-
-  if (!pageConfig) {
-    return {
-      pageConfig: null,
-      formName: 'tix',
-      targetType: 'individual-ticket',
-      targetIndex: 0,
-      targetConfig: null,
-      targetLabel: 'Ticket',
-      guestsPerUnit: 0,
-      warning: 'No ticket pages were configured for post-create activity.',
-    };
-  }
-
-  const targetMode = purchase.targetMode === 'mixed' ? 'mixed' : 'specific';
-  const candidates = [
-    ...(Array.isArray(pageConfig.individualTickets) ? pageConfig.individualTickets : []).map((ticket, index) => ({
-      targetType: 'individual-ticket',
-      targetIndex: index,
-      targetConfig: ticket,
-      targetLabel: `${ticket.name || `Ticket ${index + 1}`}`,
-      guestsPerUnit: Math.max(0, Number(ticket.ticketsPerPurchase) || 0),
-    })),
-    ...(Array.isArray(pageConfig.sponsors) ? pageConfig.sponsors : []).map((sponsor, index) => ({
-      targetType: 'sponsor-ticket',
-      targetIndex: index,
-      targetConfig: sponsor,
-      targetLabel: `${sponsor.title || `Sponsor ${index + 1}`}`,
-      guestsPerUnit: Math.max(0, Number(sponsor.ticketsPerPurchase) || 0),
-    })),
-  ];
-
-  if (targetMode === 'mixed') {
-    if (candidates.length === 0) {
-      return {
-        pageConfig,
-        formName: pageConfig.formName || 'tix',
-        targetMode,
-        targetType: 'individual-ticket',
-        targetIndex: 0,
-        targetConfig: null,
-        targetLabel: 'Ticket',
-        guestsPerUnit: 0,
-        candidates: [],
-        warning: `No purchasable ticket or sponsor options were configured on ${pageConfig.formName || 'tix'}.`,
-      };
-    }
-
-    return {
-      pageConfig,
-      formName: pageConfig.formName || 'tix',
-      targetMode,
-      targetType: candidates[0].targetType,
-      targetIndex: candidates[0].targetIndex,
-      targetConfig: candidates[0].targetConfig,
-      targetLabel: candidates[0].targetLabel,
-      guestsPerUnit: candidates[0].guestsPerUnit,
-      candidates,
-      warning: null,
-    };
-  }
-
-  const targetType = purchase.targetType === 'sponsor-ticket' ? 'sponsor-ticket' : 'individual-ticket';
-  const targetIndex = Math.max(0, Number(purchase.targetIndex) || 0);
-  const targetPool = targetType === 'sponsor-ticket' ? pageConfig.sponsors : pageConfig.individualTickets;
-  const targetConfig = targetPool[targetIndex] || targetPool[0] || null;
-
-  if (!targetConfig) {
-    return {
-      pageConfig,
-      formName: pageConfig.formName || 'tix',
-      targetMode,
-      targetType,
-      targetIndex,
-      targetConfig: null,
-      targetLabel: targetType === 'sponsor-ticket' ? 'Sponsor' : 'Ticket',
-      guestsPerUnit: 0,
-      candidates,
-      warning: `No ${targetType === 'sponsor-ticket' ? 'sponsor levels' : 'individual tickets'} were configured on ${pageConfig.formName || 'tix'}.`,
-    };
-  }
-
-  return {
-    pageConfig,
-    formName: pageConfig.formName || 'tix',
-    targetMode,
-    targetType,
-    targetIndex,
-    targetConfig,
-    targetLabel: targetType === 'sponsor-ticket'
-      ? (targetConfig.title || 'Sponsor')
-      : (targetConfig.name || 'Ticket'),
-    guestsPerUnit: Math.max(0, Number(targetConfig.ticketsPerPurchase) || 0),
-    candidates,
-    warning: null,
-  };
-}
-
-function resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal = 0) {
-  const candidates = Array.isArray(resolvedTarget?.candidates) ? resolvedTarget.candidates : [];
-  if (resolvedTarget?.targetMode !== 'mixed' || candidates.length === 0) {
-    return resolvedTarget;
-  }
-  const candidate = candidates[purchaseOrdinal % candidates.length] || candidates[0];
-  return {
-    ...resolvedTarget,
-    targetType: candidate.targetType,
-    targetIndex: candidate.targetIndex,
-    targetConfig: candidate.targetConfig,
-    targetLabel: candidate.targetType === 'sponsor-ticket'
-      ? `${candidate.targetLabel} (Sponsor)`
-      : `${candidate.targetLabel} (Individual)`,
-    guestsPerUnit: candidate.guestsPerUnit,
-  };
-}
-
-const PAYMENT_METHOD_IDS = Object.freeze({
-  credit_card: 1,
-  check: 2,
-  cash: 5,
-  invoice: 8,
-});
-
-const ITEM_TYPE_IDS = Object.freeze({
-  silent: 10,
-  live: 20,
-  donation: 30,
-  quantity: 40,
-});
-
-function purchaseTypeForTarget(targetType) {
-  if (targetType === 'sponsor-ticket') return 'sponsor';
-  if (targetType === 'underwriting-ticket') return 'underwriting';
-  return 'individual';
-}
-
-function buildTicketPurchaseExecutionPlan(ticketPurchases) {
-  const paymentMix = ticketPurchases?.paymentMix || {};
-  const plan = [];
-  ['check', 'cash', 'invoice', 'credit_card'].forEach((method) => {
-    const count = Math.max(0, Number(paymentMix[method]) || 0);
-    for (let index = 0; index < count; index += 1) {
-      plan.push(method);
-    }
-  });
-  if (plan.length === 0) {
-    plan.push(ticketPurchases?.paymentMethod || 'check');
-  }
-  return plan;
-}
-
-// maxTotal bounds plan expansion (each checkout consumes at least one bidder,
-// so the caller passes the bidder count) — recipes are arbitrary JSON and a
-// non-finite or huge count must not hang or exhaust memory here.
-function buildButlerCheckoutPlan(perType, typeIdsByName, maxTotal = Infinity) {
-  const plan = [];
-  const warnings = [];
-  let requestedTotal = 0;
-  Object.entries(perType || {}).forEach(([name, count]) => {
-    const match = typeIdsByName.get(String(name).toLowerCase());
-    if (!match) {
-      warnings.push({ section: 'butlerCheckouts', name, message: `custom payment type "${name}" not found on the event` });
-      return;
-    }
-    const n = Math.max(0, Math.floor(Number(count) || 0));
-    if (!Number.isFinite(n)) {
-      warnings.push({ section: 'butlerCheckouts', name, message: `${JSON.stringify(count)} is not a usable count` });
-      return;
-    }
-    requestedTotal += n;
-    for (let i = 0; i < n && plan.length < maxTotal; i += 1) plan.push({ typeName: match.name, typeId: match.id });
-  });
-  if (requestedTotal > plan.length) {
-    warnings.push({
-      section: 'butlerCheckouts',
-      message: `requested ${requestedTotal} checkouts exceed the ${plan.length} available bidders; capped`,
-    });
-  }
-  return { plan, warnings };
-}
-
-// Builds the urlencoded fields for POST /ajax/butler/checkout.php exactly like
-// ClickBid's butler checkout.js: rows are a JSON string (max_input_vars dodge),
-// payTypeId=99 is "Other" (skips payment processing), checkOutMethodId=4 is
-// the Butler channel. The server enforces sum(rows subTotal+taxAmount) ==
-// its own recomputed total == totalAmount, so totals derive from the rows.
-function buildButlerCheckoutPostData({ csrfToken, bidderId, scraped, customPaymentTypeId }) {
-  const round2 = (n) => Math.round(n * 100) / 100;
-  const taxAmount = scraped.rows.reduce((sum, row) => sum + (Number(row.taxAmount) || 0), 0);
-  const totalAmount = scraped.rows.reduce(
-    (sum, row) => sum + (Number(row.subTotal) || 0) + (Number(row.taxAmount) || 0),
-    0,
-  );
-  return {
-    action: 'checkout',
-    csrf: csrfToken,
-    bidderId: String(bidderId),
-    fmvAmount: String(scraped.fmvAmount ?? 0),
-    bidAmount: String(scraped.bidAmount ?? 0),
-    donationAmount: String(scraped.donationAmount ?? 0),
-    taxAmount: String(round2(taxAmount)),
-    totalAmount: String(round2(totalAmount)),
-    payTypeId: '99',
-    checkOutMethodId: '4',
-    checkNumber: '',
-    firstName: scraped.firstName || '',
-    lastName: scraped.lastName || '',
-    address: scraped.address || '',
-    address2: scraped.address2 || '',
-    city: scraped.city || '',
-    state: scraped.state || '',
-    zip: scraped.zip || '',
-    rows: JSON.stringify(scraped.rows),
-    ...(customPaymentTypeId ? { customPaymentTypeId: String(customPaymentTypeId) } : {}),
-  };
-}
-
-// Reads {id, name} for every custom payment type from the server-rendered
-// auction-settings rows (ClickBid has no GET/list route for these).
-async function readCustomPaymentTypeIds(page, baseUrl) {
-  await page.goto(`${baseUrl}/admin/auction_settings.php?expand=payments`, { waitUntil: 'domcontentloaded' });
-  const rows = await page.evaluate(() => (
-    Array.from(document.querySelectorAll('.custom-payment-type-row'))
-      .map((row) => ({
-        id: row.dataset.id || '',
-        name: row.querySelector('input[name="custom-payment-type"]')?.value?.trim() || '',
-      }))
-      .filter((row) => row.id && row.name)
-  ));
-  return new Map(rows.map((row) => [row.name.toLowerCase(), row]));
-}
-
-// Light JSON probe: does this bidder have unpaid winning bids right now?
-async function fetchButlerBidderSummary(page, baseUrl, csrfToken, bidderId) {
-  const result = await postAdminForm(page, `${baseUrl}/ajax/butler/event-utilities.php`, {
-    action: 'get-bidder-by-id',
-    csrf: csrfToken,
-    bidder_id: String(bidderId),
-  });
-  const bidder = result.body?.bidder;
-  const winning = bidder?.winning || {};
-  return {
-    hasWinning: ((winning.before_closing?.length || 0) + (winning.after_closing?.length || 0)) > 0,
-    queued: Boolean(bidder?.checkout_queue_exists),
-  };
-}
-
-// POSTs the butler checkout PAGE for a bidder and scrapes the server-rendered
-// row checkboxes + totals + bidder fields — the same data ClickBid's own JS
-// posts, which guarantees the server's three-way total check passes.
-async function scrapeButlerCheckoutPage(page, baseUrl, csrfToken, bidderId) {
-  await page.evaluate(({ url, csrf, bidder }) => {
-    window.__mkeventNavPending = true;
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.action = url;
-    const add = (name, value) => {
-      const input = document.createElement('input');
-      input.type = 'hidden';
-      input.name = name;
-      input.value = value;
-      form.appendChild(input);
-    };
-    add('csrf', csrf);
-    add('bidder-id', bidder);
-    add('loc', 'butler');
-    document.body.appendChild(form);
-    form.submit();
-  }, { url: `${baseUrl}/butler/checkout.php`, csrf: csrfToken, bidder: String(bidderId) });
-  // The marker dies with the old document, so this resolves after navigation.
-  await page.waitForFunction(() => !window.__mkeventNavPending, { timeout: 20000 });
-  await page.waitForLoadState('domcontentloaded');
-
-  return page.evaluate(() => {
-    const rows = [];
-    document.querySelectorAll('.item-row:checked').forEach((checkbox) => {
-      if (checkbox.id === 'credit-card-fees') return; // card fees never apply to payTypeId=99
-      rows.push({
-        itemId: checkbox.dataset.itemId || 0,
-        bidId: checkbox.dataset.bidId || 0,
-        taxable: checkbox.dataset.taxable || 0,
-        taxRate: checkbox.dataset.taxRate || 0,
-        taxAmount: parseFloat(checkbox.dataset.taxAmount || 0),
-        typeId: parseInt(checkbox.dataset.typeId || 0, 10),
-        fmv: checkbox.dataset.fmv || 0,
-        quantityCount: checkbox.dataset.quantityCount || 0,
-        quantityPurchased: checkbox.dataset.quantityPurchased || 0,
-        subTotal: parseFloat(checkbox.dataset.subTotal || 0),
-      });
-    });
-    const val = (sel) => document.querySelector(sel)?.value ?? '';
-    return {
-      rows,
-      queued: Boolean(document.querySelector('#checkout-message')),
-      firstName: val('input[name="first-name"]').trim(),
-      lastName: val('input[name="last-name"]').trim(),
-      address: val('input[name="address"]').trim(),
-      address2: val('input[name="address2"]').trim(),
-      city: val('input[name="city"]').trim(),
-      state: val('input[name="state"]').trim(),
-      zip: val('input[name="zip"]').trim(),
-      fmvAmount: parseFloat(val('input[name="fmv-amount"]') || 0) || 0,
-      bidAmount: parseFloat(val('input[name="bid-amount"]') || 0) || 0,
-      donationAmount: parseFloat(val('input[name="donation-amount"]') || 0) || 0,
-    };
-  });
-}
-
-async function applyButlerCheckouts(page, baseUrl, butlerCheckouts, bidders, applied, skipped, warnings) {
-  const requested = butlerCheckouts || {};
-  const perTypeEntries = Object.entries(requested.perType || {}).filter(([, count]) => Number(count) > 0);
-  if (!perTypeEntries.length) {
-    skipped.push({ section: 'butlerCheckouts', reason: 'no checkout counts configured' });
-    return;
-  }
-
-  // Admin page first, then butler pages — one navigation each.
-  let typeIds;
-  let csrfToken;
-  try {
-    typeIds = await readCustomPaymentTypeIds(page, baseUrl);
-    csrfToken = await fetchCsrfTokenFromButler(page, { baseUrl });
-  } catch (error) {
-    warnings.push({ section: 'butlerCheckouts', message: `setup failed: ${error.message}` });
-    skipped.push({ section: 'butlerCheckouts', reason: 'setup failed (see warnings)' });
-    return;
-  }
-
-  const { plan, warnings: planWarnings } = buildButlerCheckoutPlan(requested.perType, typeIds, bidders.length);
-  warnings.push(...planWarnings);
-  if (!plan.length) {
-    skipped.push({ section: 'butlerCheckouts', reason: 'no matching custom payment types on the event' });
-    return;
-  }
-
-  const queue = [...bidders];
-  for (const entry of plan) {
-    let done = false;
-    while (queue.length && !done) {
-      const bidder = queue.shift();
-      try {
-        const summary = await fetchButlerBidderSummary(page, baseUrl, csrfToken, bidder.id);
-        if (!summary.hasWinning || summary.queued) continue;
-
-        const scraped = await scrapeButlerCheckoutPage(page, baseUrl, csrfToken, bidder.id);
-        if (scraped.queued || !scraped.rows.length) continue;
-
-        const postData = buildButlerCheckoutPostData({
-          csrfToken,
-          bidderId: bidder.id,
-          scraped,
-          customPaymentTypeId: entry.typeId,
-        });
-        const result = await postAdminForm(page, `${baseUrl}/ajax/butler/checkout.php`, postData, { 'X-CSRF-TOKEN': csrfToken });
-        if (result.status < 400 && result.body?.success) {
-          applied.push({
-            section: 'butlerCheckouts',
-            bidder: buildBidderDisplayName(bidder),
-            paymentType: entry.typeName,
-            total: postData.totalAmount,
-          });
-          done = true;
-        } else {
-          warnings.push({
-            section: 'butlerCheckouts',
-            bidder: buildBidderDisplayName(bidder),
-            paymentType: entry.typeName,
-            message: result.body?.message || `HTTP ${result.status}`,
-          });
-        }
-      } catch (error) {
-        warnings.push({
-          section: 'butlerCheckouts',
-          bidder: buildBidderDisplayName(bidder),
-          paymentType: entry.typeName,
-          message: error.message,
-        });
-      }
-    }
-    if (!done) {
-      warnings.push({
-        section: 'butlerCheckouts',
-        paymentType: entry.typeName,
-        message: 'no remaining bidders with unpaid winning bids',
-      });
-    }
-  }
-}
-
-function resolveTicketPurchasePaymentSupport(pageConfig) {
-  const settings = pageConfig?.settings || {};
-  return {
-    check: settings.check !== false,
-    cash: Boolean(settings.cash),
-    invoice: settings.sendInvoice !== false,
-    credit_card: settings.creditCard !== false,
-  };
-}
-
-function buildBidderDisplayName(bidder) {
-  const first = String(bidder?.first_name || bidder?.firstName || '').trim();
-  const last = String(bidder?.last_name || bidder?.lastName || '').trim();
-  return [first, last].filter(Boolean).join(' ') || `Bidder ${bidder?.bidder_number || bidder?.id || ''}`.trim();
-}
-
-function filterPostCreateAuctionItems(items, activity) {
-  const source = Array.isArray(items) ? items : [];
-  return source.filter((item) => (
-    (activity?.includeSilent !== false && Number(item?.item_type_id) === ITEM_TYPE_IDS.silent)
-    || (activity?.includeLive !== false && Number(item?.item_type_id) === ITEM_TYPE_IDS.live)
-  ));
-}
-
-function filterPostCreateDonationItems(items) {
-  return (Array.isArray(items) ? items : [])
-    .filter((item) => Number(item?.item_type_id) === ITEM_TYPE_IDS.donation);
-}
-
-function pickRoundRobin(list, index) {
-  if (!Array.isArray(list) || list.length === 0) return null;
-  return list[index % list.length] || null;
-}
-
-function pickRandom(list) {
-  if (!Array.isArray(list) || list.length === 0) return null;
-  return list[Math.floor(Math.random() * list.length)] || null;
-}
-
-function pickRandomSubset(list, count) {
-  const source = Array.isArray(list) ? [...list] : [];
-  const limit = Math.max(0, Math.min(source.length, Number(count) || 0));
-  for (let index = source.length - 1; index > 0; index -= 1) {
-    const swapIndex = Math.floor(Math.random() * (index + 1));
-    [source[index], source[swapIndex]] = [source[swapIndex], source[index]];
-  }
-  return source.slice(0, limit);
-}
-
-function randomIntInclusive(min, max) {
-  const low = Math.min(min, max);
-  const high = Math.max(min, max);
-  return Math.floor(Math.random() * (high - low + 1)) + low;
-}
-
-function buildAuctionActivityPools(bidders, items, totalActions) {
-  const bidderList = Array.isArray(bidders) ? bidders : [];
-  const itemList = Array.isArray(items) ? items : [];
-  const actionCount = Math.max(0, Number(totalActions) || 0);
-  const activeBidderCount = Math.min(
-    bidderList.length,
-    Math.max(1, Math.min(12, Math.ceil(actionCount / 2) || 1)),
-  );
-  const hotItemCount = Math.min(
-    itemList.length,
-    Math.max(1, Math.min(8, Math.ceil(actionCount / 3) || 1)),
-  );
-  return {
-    activeBidders: pickRandomSubset(bidderList, activeBidderCount),
-    hotItems: pickRandomSubset(itemList, hotItemCount),
-  };
-}
-
-function chooseAuctionItem(hotItems, itemBidCounts) {
-  const ranked = (Array.isArray(hotItems) ? hotItems : [])
-    .map((item) => ({ item, count: itemBidCounts.get(String(item.id)) || 0 }))
-    .sort((left, right) => left.count - right.count);
-  if (ranked.length === 0) return null;
-  const contenders = ranked.slice(0, Math.max(1, Math.ceil(ranked.length / 2)));
-  return pickRandom(contenders)?.item || ranked[0].item;
-}
-
-function chooseBidderForAuctionItem(activeBidders, itemId, itemBidderHistory, lastBidderByItem) {
-  const source = Array.isArray(activeBidders) ? activeBidders : [];
-  const itemKey = String(itemId);
-  const seenForItem = itemBidderHistory.get(itemKey) || new Set();
-  const lastBidderId = String(lastBidderByItem.get(itemKey) || '');
-
-  let candidates = source.filter((bidder) => !seenForItem.has(String(bidder.id)));
-  if (!candidates.length) {
-    candidates = source.filter((bidder) => String(bidder.id) !== lastBidderId);
-  }
-  if (!candidates.length) {
-    candidates = source;
-  }
-  return pickRandom(candidates);
-}
-
-const loginAsBidderRouteModeByHost = new Map();
-const manageBiddersCsrfByHost = new Map();
-
-function scrapeCsrfMetaFromHtml(html) {
-  const text = String(html || '');
-  const m = text.match(/<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i)
-    || text.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']csrf-token["']/i);
-  return m ? m[1] : '';
-}
-
-async function fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug, { forceRefresh = false } = {}) {
-  const hostKey = `${baseUrl}|${eventSlug}`;
-  if (!forceRefresh && manageBiddersCsrfByHost.has(hostKey)) {
-    return manageBiddersCsrfByHost.get(hostKey);
-  }
-  const resp = await adminPage.request.get(`${baseUrl}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders`);
-  if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
-    loginAsBidderRouteModeByHost.set(baseUrl, 'legacy');
-    return '';
-  }
-  const html = await resp.text();
-  const csrf = scrapeCsrfMetaFromHtml(html);
-  if (csrf) manageBiddersCsrfByHost.set(hostKey, csrf);
-  return csrf;
-}
-
-async function requestPlaywrightLoginAsBidderToken(adminPage, baseUrl, eventSlug, bidderId) {
-  const tryLaravel = async () => {
-    let csrf = await fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug);
-    if (loginAsBidderRouteModeByHost.get(baseUrl) === 'legacy') {
-      return { unsupported: true, status: 404 };
-    }
-    const url = `${baseUrl}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders/bidders/${encodeURIComponent(bidderId)}/login-as-bidder`;
-    const postOnce = (token) => adminPage.request.post(url, {
-      data: {},
-      headers: {
-        'X-Requested-With': 'XMLHttpRequest',
-        Accept: 'application/json',
-        ...(token ? { 'X-CSRF-TOKEN': token } : {}),
-      },
-    });
-    let resp = await postOnce(csrf);
-    if (resp.status() === 419) {
-      manageBiddersCsrfByHost.delete(`${baseUrl}|${eventSlug}`);
-      csrf = await fetchPlaywrightManageBiddersCsrf(adminPage, baseUrl, eventSlug, { forceRefresh: true });
-      if (loginAsBidderRouteModeByHost.get(baseUrl) === 'legacy') {
-        return { unsupported: true, status: 404 };
-      }
-      resp = await postOnce(csrf);
-    }
-    if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
-      return { unsupported: true, status: resp.status() };
-    }
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok() || data?.success === false || !data?.token) {
-      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId} via Laravel route: ${resp.status()}`) };
-    }
-    loginAsBidderRouteModeByHost.set(baseUrl, 'laravel');
-    return { token: String(data.token), url: data.url || null };
-  };
-
-  const tryLegacy = async () => {
-    const resp = await adminPage.request.post(`${baseUrl}/ajax/admin/manage-bidders.php`, {
-      form: {
-        action: 'log_in_as_bidder',
-        bidderId: String(bidderId),
-      },
-      headers: {
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-    });
-    if (resp.status() === 404 || resp.status() === 405 || /not_found\.php/i.test(resp.url())) {
-      return { unsupported: true, status: resp.status() };
-    }
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok() || data?.success === false || !data?.token) {
-      return { error: new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: ${resp.status()}`) };
-    }
-    loginAsBidderRouteModeByHost.set(baseUrl, 'legacy');
-    return { token: String(data.token), url: data.url || null };
-  };
-
-  const mode = loginAsBidderRouteModeByHost.get(baseUrl) || null;
-  if (mode === 'legacy') {
-    const res = await tryLegacy();
-    if (!res.unsupported) {
-      if (res.error) throw res.error;
-      return res;
-    }
-    loginAsBidderRouteModeByHost.delete(baseUrl);
-    const fallback = await tryLaravel();
-    if (fallback.error) throw fallback.error;
-    if (fallback.unsupported) {
-      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: legacy ${res.status}, Laravel ${fallback.status}`);
-    }
-    return fallback;
-  }
-
-  const primary = await tryLaravel();
-  if (!primary.unsupported) {
-    if (primary.error) throw primary.error;
-    return primary;
-  }
-  const fallback = await tryLegacy();
-  if (fallback.error) throw fallback.error;
-  if (fallback.unsupported) {
-    throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: Laravel ${primary.status}, legacy ${fallback.status}`);
-  }
-  return fallback;
-}
-
-async function authenticateAsBidder(adminPage, browser, bidderId, eventSlug, baseUrl) {
-  const tokenData = await requestPlaywrightLoginAsBidderToken(adminPage, baseUrl, eventSlug, bidderId);
-
-  const bidderContext = await browser.newContext({ ignoreHTTPSErrors: true });
-  const bidderPage = await bidderContext.newPage();
-  await bidderPage.request.post(`${baseUrl}/app/public/bidapp/${eventSlug}/login-as-bidder`, {
-    form: {
-      bidder_id: String(bidderId),
-      token: tokenData.token,
-    },
-  });
-  try {
-    await bidderPage.goto(`${baseUrl}/app/public/bidapp/${eventSlug}/auction`, {
-      waitUntil: 'domcontentloaded',
-      timeout: 45000,
-    });
-  } catch (error) {
-    process.stderr.write(`[fallback] Bidder ${bidderId} auction page load timed out once; retrying: ${error.message}\n`);
-    await bidderPage.goto(`${baseUrl}/app/public/bidapp/${eventSlug}/auction`, {
-      waitUntil: 'commit',
-      timeout: 45000,
-    });
-  }
-  return { bidderContext, bidderPage };
-}
-
-function createBidderSessionCache(authenticate) {
-  const sessions = new Map();
-
-  const get = async (bidderId) => {
-    const key = String(bidderId);
-    if (!sessions.has(key)) {
-      const sessionPromise = Promise.resolve()
-        .then(() => authenticate(bidderId))
-        .catch((error) => {
-          sessions.delete(key);
-          throw error;
-        });
-      sessions.set(key, sessionPromise);
-    }
-    return sessions.get(key);
-  };
-
-  const discard = async (bidderId) => {
-    const key = String(bidderId);
-    const sessionPromise = sessions.get(key);
-    sessions.delete(key);
-    if (!sessionPromise) return;
-    try {
-      const session = await sessionPromise;
-      await session?.bidderContext?.close?.().catch(() => undefined);
-    } catch (_) {
-      // Failed session creation already removed the cache entry.
-    }
-  };
-
-  const closeAll = async () => {
-    const sessionPromises = Array.from(sessions.values());
-    sessions.clear();
-    await Promise.all(sessionPromises.map(async (sessionPromise) => {
-      try {
-        const session = await sessionPromise;
-        await session?.bidderContext?.close?.().catch(() => undefined);
-      } catch (_) {
-        // Ignore cleanup failures.
-      }
-    }));
-  };
-
-  return { get, discard, closeAll };
-}
-
-async function readBidappCsrfToken(page) {
-  const token = await page.evaluate(() => {
-    const meta = document.querySelector('meta[name="csrf-token"]');
-    return meta?.getAttribute('content') || '';
-  });
-  if (token) return token;
-  const cookies = await page.context().cookies();
-  const xsrf = cookies.find((cookie) => cookie.name === 'XSRF-TOKEN');
-  return xsrf ? decodeURIComponent(xsrf.value) : '';
-}
-
-function bidappHeaders(csrfToken) {
-  const headers = {
-    'Content-Type': 'application/json',
-    'Accept': 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
-  };
-  if (csrfToken) {
-    headers['X-CSRF-TOKEN'] = csrfToken;
-    headers['X-XSRF-TOKEN'] = csrfToken;
-  }
-  return headers;
 }
 
 async function parseApiResponseBody(response) {
@@ -2472,19 +860,6 @@ async function parseApiResponseBody(response) {
   } catch (_) {
     return text;
   }
-}
-
-async function postJson(page, url, data, extraHeaders = {}) {
-  const response = await page.request.post(url, {
-    data,
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      ...extraHeaders,
-    },
-  });
-  const body = await parseApiResponseBody(response);
-  return { response, body };
 }
 
 async function findOrganizationEventBySlug(page, baseUrl, organizationId, slug, attempts = 3) {
@@ -2641,255 +1016,6 @@ async function createEventViaAdminWizard(page, payload, originalFailureMessage) 
   return result;
 }
 
-function stripeFormBody(params) {
-  const body = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value === undefined || value === null || value === '') return;
-    body.append(key, String(value));
-  });
-  return body;
-}
-
-async function postStripeForm(url, publishableKey, params) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${publishableKey}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: stripeFormBody(params),
-  });
-
-  const text = await response.text();
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch (_) {
-    body = text;
-  }
-
-  if (!response.ok || body?.error) {
-    const message = body?.error?.message || body?.message || text || `Stripe request failed: ${response.status}`;
-    throw new Error(message);
-  }
-
-  return body;
-}
-
-async function fetchStripePublishableKey(page, baseUrl, organizationId) {
-  const response = await page.request.get(`${baseUrl}/app/public/api/stripe/v3/organizations/${organizationId}/key`, {
-    headers: { Accept: 'application/json' },
-  });
-  const body = await parseApiResponseBody(response);
-  if (!response.ok() || !body?.publicKey) {
-    throw new Error(`Stripe public key request failed: ${typeof body === 'string' ? body : JSON.stringify(body)}`);
-  }
-  return body.publicKey;
-}
-
-async function createStripePaymentMethod(publishableKey, purchaser) {
-  return postStripeForm('https://api.stripe.com/v1/payment_methods', publishableKey, {
-    type: 'card',
-    'card[number]': '4242424242424242',
-    'card[exp_month]': '12',
-    'card[exp_year]': '2035',
-    'card[cvc]': '123',
-    'billing_details[name]': `${purchaser.firstName} ${purchaser.lastName}`.trim(),
-    'billing_details[email]': purchaser.email,
-    'billing_details[phone]': purchaser.phone,
-    'billing_details[address][line1]': purchaser.address,
-    'billing_details[address][city]': purchaser.city,
-    'billing_details[address][state]': purchaser.state,
-    'billing_details[address][postal_code]': purchaser.postalCode,
-    'billing_details[address][country]': 'US',
-  });
-}
-
-async function confirmStripePaymentIntent(publishableKey, paymentIntentId, clientSecret, paymentMethodId, returnUrl) {
-  return postStripeForm(`https://api.stripe.com/v1/payment_intents/${paymentIntentId}/confirm`, publishableKey, {
-    client_secret: clientSecret,
-    payment_method: paymentMethodId,
-    return_url: returnUrl,
-  });
-}
-
-async function placeBidappBid(page, baseUrl, eventSlug, itemId, amount, maxAmount = null) {
-  const csrfToken = await readBidappCsrfToken(page);
-  const response = await page.request.post(`${baseUrl}/app/public/bidapp/${eventSlug}/auction/bids/${itemId}`, {
-    data: maxAmount
-      ? { type: 'max_bid', amount, max_amount: maxAmount }
-      : { type: 'fast_bid', amount },
-    headers: bidappHeaders(csrfToken),
-  });
-  const body = await parseApiResponseBody(response);
-  if (!response.ok()) {
-    throw new Error(typeof body === 'string' ? body : JSON.stringify(body));
-  }
-  return body;
-}
-
-async function placeBidappDonation(page, baseUrl, eventSlug, itemId, amount, isAnonymous = false) {
-  const csrfToken = await readBidappCsrfToken(page);
-  const response = await page.request.post(`${baseUrl}/app/public/bidapp/${eventSlug}/donate/${itemId}`, {
-    data: {
-      one_time_amount: amount,
-      recurring_amount: 0,
-      is_anonymous: isAnonymous,
-      admin_fee_opt_out: false,
-      hide_notes: true,
-      notes: '',
-    },
-    headers: bidappHeaders(csrfToken),
-  });
-  const body = await parseApiResponseBody(response);
-  if (!response.ok()) {
-    throw new Error(typeof body === 'string' ? body : JSON.stringify(body));
-  }
-  return body;
-}
-
-async function performApiTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, paymentMethod = 'check', purchaseOrdinal = 0) {
-  const formName = resolvedTarget.formName;
-  const { purchaser, purchaseType, unitCount, expectedGuests, guestSeeds } = buildTicketPurchaseSeedData(
-    postCreateActivity,
-    resolvedTarget,
-    purchaseOrdinal,
-  );
-  const paymentMethodId = PAYMENT_METHOD_IDS[paymentMethod] || PAYMENT_METHOD_IDS.check;
-  const snapshot = await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName);
-  const snapshotTargets = snapshot.targets?.[purchaseType] || [];
-  const snapshotTarget = snapshotTargets[resolvedTarget.targetIndex] || snapshotTargets[0] || null;
-  if (!snapshotTarget) {
-    throw new Error(`No ${purchaseType} ticket element found at index ${resolvedTarget.targetIndex}`);
-  }
-  const requestData = buildTicketPurchaseRequestData(snapshotTarget, purchaser, guestSeeds, paymentMethodId, unitCount);
-  process.stderr.write(`[fallback] API ticket purchase: ${purchaseType} index=${resolvedTarget.targetIndex} qty=${unitCount} payment=${paymentMethod}\n`);
-  const validateUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}/validate`;
-  const storeUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}`;
-  const validateResult = await postJson(page, validateUrl, requestData);
-  if (!validateResult.response.ok()) {
-    const bodyStr = typeof validateResult.body === 'string' ? validateResult.body : JSON.stringify(validateResult.body);
-    throw new Error(`API ticket purchase failed at validate (HTTP ${validateResult.response.status()}): ${bodyStr.slice(0, 600)}`);
-  }
-  const storeResult = await postJson(page, storeUrl, requestData);
-  if (!storeResult.response.ok()) {
-    const bodyStr = typeof storeResult.body === 'string' ? storeResult.body : JSON.stringify(storeResult.body);
-    throw new Error(`API ticket purchase failed at store (HTTP ${storeResult.response.status()}): ${bodyStr.slice(0, 600)}`);
-  }
-
-  process.stderr.write(`[fallback] API ticket purchase OK: total=$${requestData.total} guests=${requestData.guests.length}\n`);
-
-  return {
-    purchaser,
-    guestCount: requestData.guests.length ?? expectedGuests,
-    donationApplied: false,
-    // Donations never route through the API path (they require the credit-card
-    // browser checkout), so there is no donation warning to surface here.
-    warning: null,
-  };
-}
-
-async function performDirectStripeTicketPurchase(page, baseUrl, eventSlug, postCreateActivity, resolvedTarget, purchaseOrdinal = 0, addDonation = false) {
-  const purchase = postCreateActivity.ticketPurchases;
-  const formName = resolvedTarget.formName;
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: preparing ${resolvedTarget.targetLabel} on ${formName}\n`);
-  const { purchaser, purchaseType, unitCount, expectedGuests, guestSeeds } = buildTicketPurchaseSeedData(
-    postCreateActivity,
-    resolvedTarget,
-    purchaseOrdinal,
-  );
-  const snapshot = await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName);
-  const snapshotTargets = snapshot.targets?.[purchaseType] || [];
-  const snapshotTarget = snapshotTargets[resolvedTarget.targetIndex] || snapshotTargets[0] || null;
-  if (!snapshotTarget) {
-    throw new Error(`No ${purchaseType} ticket element found at index ${resolvedTarget.targetIndex}`);
-  }
-
-  const donationTarget = (addDonation && Array.isArray(snapshot.donations) && snapshot.donations[0])
-    ? { ...snapshot.donations[0], amount: Number(purchase?.donationAmount) || 0 }
-    : null;
-  const donationApplied = Boolean(donationTarget && donationTarget.amount > 0);
-  const requestData = buildTicketPurchaseRequestData(
-    snapshotTarget,
-    purchaser,
-    guestSeeds,
-    PAYMENT_METHOD_IDS.credit_card,
-    unitCount,
-    donationApplied ? donationTarget : null,
-  );
-  const validateUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}/validate`;
-  const storeUrl = `${baseUrl}/app/public/bidapp/${eventSlug}/tickets/${formName}`;
-  const validateResult = await postJson(page, validateUrl, requestData);
-  if (!validateResult.response.ok()) {
-    const bodyStr = typeof validateResult.body === 'string' ? validateResult.body : JSON.stringify(validateResult.body);
-    throw new Error(`Direct Stripe ticket purchase failed at validate (HTTP ${validateResult.response.status()}): ${bodyStr.slice(0, 600)}`);
-  }
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: validate OK\n`);
-
-  const publishableKey = await fetchStripePublishableKey(page, baseUrl, snapshot.organizationId);
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: Stripe public key OK\n`);
-  const intentResult = await postJson(
-    page,
-    `${baseUrl}/app/public/api/stripe/v3/organizations/${snapshot.organizationId}/events/${snapshot.eventId}/create-payment`,
-    {
-      amount: requestData.total,
-      offSession: false,
-      metadata: {
-        first_name: purchaser.firstName,
-        last_name: purchaser.lastName,
-        address: purchaser.address || '',
-        city: purchaser.city || '',
-        state: purchaser.state || '',
-        zip: purchaser.postalCode || '',
-        email: purchaser.email,
-        phone: purchaser.phone,
-      },
-      createCustomer: true,
-      setupFutureUsage: 'off_session',
-      captureMethod: 'manual',
-    },
-  );
-  if (!intentResult.response.ok() || !intentResult.body?.paymentIntentId || !intentResult.body?.clientSecretId) {
-    const bodyStr = typeof intentResult.body === 'string' ? intentResult.body : JSON.stringify(intentResult.body);
-    throw new Error(`Direct Stripe payment intent failed (HTTP ${intentResult.response.status()}): ${bodyStr.slice(0, 600)}`);
-  }
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: payment intent ${intentResult.body.paymentIntentId} created\n`);
-
-  const paymentMethod = await createStripePaymentMethod(publishableKey, purchaser);
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: payment method ${paymentMethod.id} created\n`);
-  const confirmedIntent = await confirmStripePaymentIntent(
-    publishableKey,
-    intentResult.body.paymentIntentId,
-    intentResult.body.clientSecretId,
-    paymentMethod.id,
-    ticketPagePublicUrl(baseUrl, eventSlug, formName),
-  );
-  const confirmedStatus = String(confirmedIntent?.status || '');
-  if (!['requires_capture', 'succeeded', 'processing'].includes(confirmedStatus)) {
-    throw new Error(`Direct Stripe confirm returned unexpected status: ${confirmedStatus || 'unknown'}`);
-  }
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: confirm status ${confirmedStatus}\n`);
-
-  const storeResult = await postJson(page, storeUrl, {
-    ...requestData,
-    paymentIntentId: intentResult.body.paymentIntentId,
-  });
-  if (!storeResult.response.ok()) {
-    const bodyStr = typeof storeResult.body === 'string' ? storeResult.body : JSON.stringify(storeResult.body);
-    throw new Error(`Direct Stripe ticket purchase failed at store (HTTP ${storeResult.response.status()}): ${bodyStr.slice(0, 600)}`);
-  }
-
-  process.stderr.write(`[fallback] Direct Stripe purchase ${purchaseOrdinal + 1}: store OK total=$${requestData.total} guests=${requestData.guests.length}\n`);
-
-  return {
-    purchaser,
-    guestCount: requestData.guests.length ?? expectedGuests,
-    donationApplied,
-    warning: null,
-    via: 'direct-stripe',
-  };
-}
-
 async function createTemporaryCheckoutPage(referencePage) {
   const currentContext = referencePage.context();
   const browser = typeof currentContext.browser === 'function'
@@ -2915,36 +1041,7 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
   const { purchaser, guestSeeds } = buildTicketPurchaseSeedData(postCreateActivity, resolvedTarget, purchaseOrdinal);
   const formName = resolvedTarget.formName;
   let donationWarning = null;
-  let resolvedPublicUrl = options.publicTicketUrl || '';
-
-  if (!options.skipDirectStripe) {
-    const snapshot = await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, formName);
-    resolvedPublicUrl = snapshot.publicUrl || resolvedPublicUrl;
-    if (addDonation && !snapshot.hasDonationSection) {
-      donationWarning = 'Donation was requested, but no donation section was available on the public ticket page. Completed credit-card ticket purchase without donation via direct Stripe.';
-    }
-    const shouldAttemptDirectStripe = !addDonation || Boolean(donationWarning) || Boolean(snapshot.donations?.length);
-
-    if (shouldAttemptDirectStripe) {
-      try {
-        const result = await performDirectStripeTicketPurchase(
-          page,
-          baseUrl,
-          eventSlug,
-          postCreateActivity,
-          resolvedTarget,
-          purchaseOrdinal,
-          Boolean(addDonation && !donationWarning),
-        );
-        if (donationWarning) {
-          return { ...result, warning: donationWarning };
-        }
-        return result;
-      } catch (error) {
-        process.stderr.write(`[fallback] Direct Stripe ticket purchase failed; falling back to browser checkout: ${error.message}\n`);
-      }
-    }
-  }
+  const resolvedPublicUrl = options.publicTicketUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName);
 
   const pooledSlot = options.checkoutPool ? await options.checkoutPool.acquire() : null;
   const checkoutSession = pooledSlot
@@ -2952,7 +1049,7 @@ async function performSeededTicketPurchase(page, baseUrl, eventSlug, postCreateA
     : await createTemporaryCheckoutPage(page);
   const checkoutPage = checkoutSession.page;
   try {
-    await gotoResolvedPublicTicketPage(checkoutPage, resolvedPublicUrl || ticketPagePublicUrl(baseUrl, eventSlug, formName));
+    await gotoResolvedPublicTicketPage(checkoutPage, resolvedPublicUrl);
     const isSponsor = resolvedTarget.targetType === 'sponsor-ticket';
     const ticketSectionSelector = isSponsor ? 'section.sponsor' : 'section.individual';
     await navigateTicketPurchaseSection(checkoutPage, isSponsor ? 'Sponsorships' : 'Tickets');
@@ -3016,21 +1113,6 @@ function shouldUseBrowserCheckout(paymentMethod) {
   return paymentMethod === 'credit_card';
 }
 
-// Mark which entries of the execution plan also add a donation: the first
-// `donationPurchaseCount` credit-card purchases. Non-credit-card purchases never
-// donate (their checkout can't). Returns a boolean array parallel to the plan.
-function assignDonationFlags(executionPlan, donationPurchaseCount) {
-  const plan = Array.isArray(executionPlan) ? executionPlan : [];
-  let remaining = Math.max(0, Number(donationPurchaseCount) || 0);
-  return plan.map((method) => {
-    if (method === 'credit_card' && remaining > 0) {
-      remaining -= 1;
-      return true;
-    }
-    return false;
-  });
-}
-
 function ticketPurchaseConcurrencyForPlan(executionPlan) {
   const methods = Array.isArray(executionPlan) ? executionPlan : [];
   // Any credit-card purchase runs the slower browser/Stripe checkout.
@@ -3039,7 +1121,7 @@ function ticketPurchaseConcurrencyForPlan(executionPlan) {
     : API_TICKET_PURCHASE_CONCURRENCY;
 }
 
-async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActivity, ticketPages, bidders = [], items = [], options = {}) {
+async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActivity, ticketPages, options = {}) {
   const normalized = postCreateActivity || {};
   if (normalized.enabled === false) {
     return { applied: [], skipped: [{ section: 'postCreateActivity', reason: 'disabled' }], warnings: [] };
@@ -3057,11 +1139,8 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
     } else {
       const paymentSupport = resolveTicketPurchasePaymentSupport(resolvedTarget.pageConfig);
       const executionPlan = buildTicketPurchaseExecutionPlan(normalized.ticketPurchases);
-      const supportedExecutionPlan = executionPlan.filter((method) => paymentSupport[method] !== false);
+      const supportedExecutionPlan = executionPlan.filter((method) => paymentSupport[method] !== false && shouldUseBrowserCheckout(method));
       const skippedMethods = executionPlan.filter((method) => paymentSupport[method] === false);
-      if (supportedExecutionPlan.length > 0 && !(options.skipDirectStripe && options.publicTicketUrl)) {
-        await getPublicTicketFormSnapshot(page, baseUrl, eventSlug, resolvedTarget.formName).catch(() => undefined);
-      }
       if (skippedMethods.length > 0) {
         const counts = skippedMethods.reduce((acc, method) => {
           acc[method] = (acc[method] || 0) + 1;
@@ -3088,27 +1167,23 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
         ? customOrdinals.map((o) => Boolean(o.addDonation))
         : assignDonationFlags(supportedExecutionPlan, normalized.ticketPurchases?.donationPurchaseCount);
       const donatingCount = donationFlags.filter(Boolean).length;
-      const hasBrowserCards = supportedExecutionPlan.some((method) => shouldUseBrowserCheckout(method));
-      const checkoutPool = hasBrowserCards
-        ? await createReusableCheckoutWorkerPool(page, concurrency, { blockNonEssential: !options.requiresInteractiveRecaptcha })
+      const checkoutPool = supportedExecutionPlan.length > 0
+        ? await createReusableCheckoutWorkerPool(options.browser || page, concurrency, { blockNonEssential: !options.requiresInteractiveRecaptcha })
         : null;
-      process.stderr.write(`[fallback] Ticket purchase execution plan: ${supportedExecutionPlan.length} supported purchase(s), concurrency=${concurrency}, donating=${donatingCount}, skipDirectStripe=${Boolean(options.skipDirectStripe)}\n`);
+      process.stderr.write(`[fallback] Browser CC checkout plan: ${supportedExecutionPlan.length} purchase(s), concurrency=${concurrency}, donating=${donatingCount}\n`);
       const ticketStartedAt = Date.now();
       let purchaseResults = [];
       try {
         purchaseResults = await mapWithConcurrency(supportedExecutionPlan, concurrency, async (paymentMethod, idx) => {
           const purchaseOrdinal = customOrdinals ? Number(customOrdinals[idx].purchaseIndex) : idx;
           const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal);
-          const useApi = !shouldUseBrowserCheckout(paymentMethod);
           const addDonation = donationFlags[idx] === true;
           try {
             const result = await withRetry(
-              () => (useApi
-                ? performApiTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, paymentMethod, purchaseOrdinal)
-                : performSeededTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, purchaseOrdinal, addDonation, {
-                  ...options,
-                  checkoutPool,
-                })),
+              () => performSeededTicketPurchase(page, baseUrl, eventSlug, normalized, purchaseTarget, purchaseOrdinal, addDonation, {
+                ...options,
+                checkoutPool,
+              }),
               {
                 attempts: options.requiresInteractiveRecaptcha ? 1 : 3,
                 shouldRetry: (err) => !err?.ticketPageUnavailable,
@@ -3119,14 +1194,14 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
             );
             return {
               applied: {
-              section: 'ticketPurchase',
-              formName: resolvedTarget.formName,
-              target: purchaseTarget.targetLabel,
-              paymentMethod,
-              via: result.via || (useApi ? 'api' : 'browser-ui'),
-              purchaserEmail: result.purchaser.email,
-              guests: result.guestCount,
-              donation: result.donationApplied ? normalized.ticketPurchases.donationAmount : 0,
+                section: 'ticketPurchase',
+                formName: resolvedTarget.formName,
+                target: purchaseTarget.targetLabel,
+                paymentMethod,
+                via: result.via || 'browser-ui',
+                purchaserEmail: result.purchaser.email,
+                guests: result.guestCount,
+                donation: result.donationApplied ? normalized.ticketPurchases.donationAmount : 0,
               },
               warning: result.warning ? {
                 section: 'ticketPurchase',
@@ -3138,16 +1213,16 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
           } catch (error) {
             return {
               warning: {
-              section: 'ticketPurchase',
-              formName: resolvedTarget.formName,
-              target: purchaseTarget.targetLabel,
-              message: `Purchase ${purchaseOrdinal + 1} failed: ${error.message}`,
+                section: 'ticketPurchase',
+                formName: resolvedTarget.formName,
+                target: purchaseTarget.targetLabel,
+                message: `Purchase ${purchaseOrdinal + 1} failed: ${error.message}`,
               },
               skipped: {
-              section: 'ticketPurchase',
-              formName: resolvedTarget.formName,
-              target: purchaseTarget.targetLabel,
-              reason: `purchase ${purchaseOrdinal + 1} failed`,
+                section: 'ticketPurchase',
+                formName: resolvedTarget.formName,
+                target: purchaseTarget.targetLabel,
+                reason: `purchase ${purchaseOrdinal + 1} failed`,
               },
             };
           }
@@ -3167,513 +1242,14 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
     skipped.push({ section: 'ticketPurchase', reason: 'disabled' });
   }
 
-  const eligibleBidders = (Array.isArray(bidders) ? bidders : [])
-    .filter((bidder) => Number(bidder?.id) > 0);
-  const auctionItems = filterPostCreateAuctionItems(items, normalized.auctionActivity);
-  const donationItems = filterPostCreateDonationItems(items);
-  const browser = page.context().browser();
-  const bidderSessions = browser
-    ? createBidderSessionCache((bidderId) => authenticateAsBidder(page, browser, bidderId, eventSlug, baseUrl))
-    : null;
-
-  try {
-    if (normalized.auctionActivity?.enabled) {
-      if (eligibleBidders.length === 0) {
-        skipped.push({ section: 'auctionActivity', reason: 'no bidders available for impersonation' });
-      } else if (auctionItems.length === 0) {
-        skipped.push({ section: 'auctionActivity', reason: 'no eligible silent/live items were created' });
-      } else if (!bidderSessions) {
-        skipped.push({ section: 'auctionActivity', reason: 'browser context unavailable for bidder impersonation' });
-      } else {
-        const auctionStartedAt = Date.now();
-        const totalBidActions = Math.max(0, Number(normalized.auctionActivity.bidCount) || 0)
-          + Math.max(0, Number(normalized.auctionActivity.maxBidCount) || 0);
-        const pools = buildAuctionActivityPools(eligibleBidders, auctionItems, totalBidActions);
-        const activeBidders = pools.activeBidders.length ? pools.activeBidders : eligibleBidders;
-        const hotItems = pools.hotItems.length ? pools.hotItems : auctionItems;
-        const itemState = new Map();
-        const itemBidCounts = new Map();
-        const itemBidderHistory = new Map();
-        const lastBidderByItem = new Map();
-        const runBidAction = async (actionIndex, type) => {
-          const item = chooseAuctionItem(hotItems, itemBidCounts);
-          const bidder = chooseBidderForAuctionItem(activeBidders, item?.id, itemBidderHistory, lastBidderByItem);
-          if (!bidder || !item) return;
-          const bidIncrement = Math.max(1, Number(item.bid_increment) || 1);
-          const current = itemState.get(String(item.id)) || Math.max(Number(item.starting_bid) || bidIncrement, bidIncrement);
-          const amount = current;
-          const maxAmount = type === 'max'
-            ? amount + (bidIncrement * randomIntInclusive(2, 5))
-            : null;
-          let bidderPage;
-          try {
-            ({ bidderPage } = await bidderSessions.get(bidder.id));
-            await placeBidappBid(bidderPage, baseUrl, eventSlug, item.id, amount, maxAmount);
-            itemState.set(String(item.id), (maxAmount || amount) + bidIncrement);
-            itemBidCounts.set(String(item.id), (itemBidCounts.get(String(item.id)) || 0) + 1);
-            if (!itemBidderHistory.has(String(item.id))) itemBidderHistory.set(String(item.id), new Set());
-            itemBidderHistory.get(String(item.id)).add(String(bidder.id));
-            lastBidderByItem.set(String(item.id), String(bidder.id));
-            applied.push({
-              section: 'auctionActivity',
-              mode: type === 'max' ? 'maxBid' : 'bid',
-              bidder: buildBidderDisplayName(bidder),
-              item: item.item_name || `Item ${item.id}`,
-              amount,
-              maxAmount,
-            });
-          } catch (error) {
-            warnings.push({
-              section: 'auctionActivity',
-              bidder: buildBidderDisplayName(bidder),
-              item: item.item_name || `Item ${item.id}`,
-              message: `Bid failed: ${error.message}`,
-            });
-            await bidderSessions.discard(bidder.id);
-          }
-        };
-
-        for (let index = 0; index < (normalized.auctionActivity.bidCount || 0); index += 1) {
-          await runBidAction(index, 'fast');
-        }
-        for (let index = 0; index < (normalized.auctionActivity.maxBidCount || 0); index += 1) {
-          await runBidAction(index + (normalized.auctionActivity.bidCount || 0), 'max');
-        }
-        process.stderr.write(`[fallback] Auction activity completed in ${elapsedSeconds(auctionStartedAt)}s\n`);
-      }
-    }
-
-    if (normalized.donationActivity?.enabled) {
-      if (eligibleBidders.length === 0) {
-        skipped.push({ section: 'donationActivity', reason: 'no bidders available for impersonation' });
-      } else if (donationItems.length === 0) {
-        skipped.push({ section: 'donationActivity', reason: 'no donation items were created' });
-      } else if (!bidderSessions) {
-        skipped.push({ section: 'donationActivity', reason: 'browser context unavailable for bidder impersonation' });
-      } else {
-        const donationStartedAt = Date.now();
-        const donationCount = Math.max(0, Number(normalized.donationActivity.donationCount) || 0);
-        for (let index = 0; index < donationCount; index += 1) {
-          const bidder = pickRoundRobin(eligibleBidders, index);
-          const item = pickRoundRobin(donationItems, index);
-          const amount = randomIntInclusive(
-            Math.max(1, Number(normalized.donationActivity.amountMin) || 1),
-            Math.max(1, Number(normalized.donationActivity.amountMax) || 1),
-          );
-          const isAnonymous = Math.random() * 100 < (Number(normalized.donationActivity.anonymousRate) || 0);
-          let bidderPage;
-          try {
-            ({ bidderPage } = await bidderSessions.get(bidder.id));
-            await placeBidappDonation(bidderPage, baseUrl, eventSlug, item.id, amount, isAnonymous);
-            applied.push({
-              section: 'donationActivity',
-              bidder: buildBidderDisplayName(bidder),
-              item: item.item_name || `Donation ${item.id}`,
-              amount,
-              anonymous: isAnonymous,
-            });
-          } catch (error) {
-            warnings.push({
-              section: 'donationActivity',
-              bidder: buildBidderDisplayName(bidder),
-              item: item.item_name || `Donation ${item.id}`,
-              message: `Donation failed: ${error.message}`,
-            });
-            await bidderSessions.discard(bidder.id);
-          }
-        }
-        process.stderr.write(`[fallback] Donation activity completed in ${elapsedSeconds(donationStartedAt)}s\n`);
-      }
-    }
-
-    if (normalized.butlerCheckouts?.enabled) {
-      if (eligibleBidders.length === 0) {
-        skipped.push({ section: 'butlerCheckouts', reason: 'no seeded bidders to check out' });
-      } else {
-        const butlerStartedAt = Date.now();
-        await applyButlerCheckouts(page, baseUrl, normalized.butlerCheckouts, eligibleBidders, applied, skipped, warnings);
-        process.stderr.write(`[fallback] Butler checkout activity completed in ${elapsedSeconds(butlerStartedAt)}s\n`);
-      }
-    }
-  } finally {
-    await bidderSessions?.closeAll();
-  }
-
   if (!applied.length && !skipped.length) {
-    skipped.push({ section: 'postCreateActivity', reason: 'no configured activity was applied' });
+    skipped.push({ section: 'postCreateActivity', reason: 'no browser checkout activity was applied' });
   }
 
-  process.stderr.write(`[fallback] Post-create activity applied=${applied.length}, skipped=${skipped.length}, warnings=${warnings.length}\n`);
+  process.stderr.write(`[fallback] Browser checkout applied=${applied.length}, skipped=${skipped.length}, warnings=${warnings.length}\n`);
   return { applied, skipped, warnings };
 }
 
-async function applyTicketPages(page, baseUrl, eventId, eventSlug, ticketPages) {
-  const normalized = ticketPages || {};
-  if (normalized.enabled === false) {
-    return { applied: [], skipped: [{ section: 'ticketPages', reason: 'disabled' }], warnings: [] };
-  }
-
-  const plans = buildTicketPagePlans(normalized);
-  if (plans.length === 0) {
-    return { applied: [], skipped: [{ section: 'ticketPages', reason: 'no pages configured' }], warnings: [] };
-  }
-
-  await switchToEvent(page, baseUrl, eventId);
-  const applied = [];
-  const skipped = [];
-  const warnings = [];
-
-  for (const plan of plans) {
-    const pageConfig = plan.page || {};
-    let currentFormName = plan.initialFormName;
-
-    process.stderr.write(`[fallback] Preparing ticket page "${plan.targetFormName}"...\n`);
-    if (!currentFormName) {
-      currentFormName = await createNewTicketPage(page, baseUrl);
-      applied.push({ section: 'ticketPageForm', action: 'create', formName: currentFormName });
-    }
-
-    if (currentFormName !== plan.targetFormName) {
-      const renameResult = await renameTicketPage(page, baseUrl, currentFormName, plan.targetFormName);
-      if (renameResult.applied) applied.push({ section: 'ticketPageForm', action: 'rename', from: currentFormName, to: plan.targetFormName });
-      else skipped.push(renameResult);
-      currentFormName = plan.targetFormName;
-    }
-
-    const settingsResult = await applyTicketPageSettings(page, baseUrl, currentFormName, pageConfig);
-    applied.push(...settingsResult.applied.map((entry) => ({ ...entry, section: 'ticketPageSettings', formName: currentFormName })));
-    skipped.push(...settingsResult.skipped.map((entry) => ({ ...entry, section: 'ticketPageSettings', formName: currentFormName })));
-    warnings.push(...settingsResult.warnings.map((entry) => ({ ...entry, section: 'ticketPageSettings', formName: currentFormName })));
-
-    await page.goto(`${baseUrl}/admin/modify_tickets.php?form_name=${encodeURIComponent(currentFormName)}`, { waitUntil: 'domcontentloaded' });
-    await page.waitForSelector('#all_tickets_wrapper', { state: 'visible', timeout: 10000 });
-    const ticketFormId = await page.locator('#i_ticket_form_id').inputValue();
-    const createdTargets = {
-      individual: [],
-      sponsor: [],
-      underwriting: [],
-    };
-
-    for (const ticket of Array.isArray(pageConfig.individualTickets) ? pageConfig.individualTickets : []) {
-      const saveResult = await createTicketRecord(page, {
-        addButtonName: 'Add Ticket',
-        formVisibleSelector: '#individual_ticket_form',
-        saveResponseSubstring: '/ajax/post_individual_ticket.php',
-        fields: {
-          '#onblur_i-name': String(ticket.name || 'Ticket'),
-          '#onblur_i-price': String(ticket.price ?? 0),
-          '#onblur_i-fmv': String(ticket.fairMarketValue ?? 0),
-          '#onblur_i-qty': String(ticket.ticketsPerPurchase ?? 1),
-          '#onblur_i-availability': String(ticket.availability ?? 0),
-        },
-        completeButtonName: 'Complete and Go Back',
-      });
-      await setSelectValue(page, '#onchange_i-visible', ticket.visible === false ? '0' : '1');
-      const ticketId = extractCreatedTicketId(saveResult);
-      if (ticketId) {
-        createdTargets.individual.push({ id: ticketId, name: ticket.name || 'Ticket' });
-        for (const question of Array.isArray(ticket.customQuestions) ? ticket.customQuestions : []) {
-          await saveCustomQuestion(page, 'individual-ticket', ticketId, question);
-          applied.push({ section: 'ticketPageCustomQuestion', type: 'individual', formName: currentFormName, record: ticket.name || 'Ticket', question: question.question || 'Custom question' });
-        }
-      }
-      applied.push({ section: 'ticketPageRecord', type: 'individual', formName: currentFormName, name: ticket.name || 'Ticket' });
-    }
-
-    for (const sponsor of Array.isArray(pageConfig.sponsors) ? pageConfig.sponsors : []) {
-      const saveResult = await createTicketRecord(page, {
-        addButtonName: 'Add Sponsor Level',
-        formVisibleSelector: '#sponsor_ticket_form',
-        saveResponseSubstring: '/ajax/post_sponsor_ticket.php',
-        fields: {
-          '#onblur_s-title': String(sponsor.title || 'Sponsor'),
-          '#onblur_s-price': String(sponsor.price ?? 0),
-          '#onblur_s-fmv': String(sponsor.fairMarketValue ?? 0),
-          '#onblur_s-ticket': String(sponsor.ticketsPerPurchase ?? 0),
-          '#onblur_s-availability': String(sponsor.availability ?? 0),
-        },
-        completeButtonName: 'Complete and Go Back',
-      });
-      await setSelectValue(page, '#onchange_s-visible', sponsor.visible === false ? '0' : '1');
-      const sponsorId = extractCreatedTicketId(saveResult);
-      if (sponsorId) {
-        createdTargets.sponsor.push({ id: sponsorId, name: sponsor.title || 'Sponsor' });
-        for (const question of Array.isArray(sponsor.customQuestions) ? sponsor.customQuestions : []) {
-          await saveCustomQuestion(page, 'sponsor-ticket', sponsorId, question);
-          applied.push({ section: 'ticketPageCustomQuestion', type: 'sponsor', formName: currentFormName, record: sponsor.title || 'Sponsor', question: question.question || 'Custom question' });
-        }
-      }
-      applied.push({ section: 'ticketPageRecord', type: 'sponsor', formName: currentFormName, name: sponsor.title || 'Sponsor' });
-    }
-
-    for (const underwriting of Array.isArray(pageConfig.underwriting) ? pageConfig.underwriting : []) {
-      const saveResult = await createTicketRecord(page, {
-        addButtonName: 'Add Underwriting',
-        formVisibleSelector: '#underwriting_ticket_form',
-        saveResponseSubstring: '/ajax/post_underwriting_ticket.php',
-        fields: {
-          '#onblur_u-title': String(underwriting.title || 'Underwriting'),
-          '#onblur_u-price': String(underwriting.price ?? 0),
-          '#onblur_u-fmv': String(underwriting.fairMarketValue ?? 0),
-          '#onblur_u-availability': String(underwriting.availability ?? 0),
-        },
-        completeButtonName: 'Complete and Go Back',
-      });
-      await setSelectValue(page, '#onchange_u-visible', underwriting.visible === false ? '0' : '1');
-      const underwritingId = extractCreatedTicketId(saveResult);
-      if (underwritingId) {
-        createdTargets.underwriting.push({ id: underwritingId, name: underwriting.title || 'Underwriting' });
-        for (const question of Array.isArray(underwriting.customQuestions) ? underwriting.customQuestions : []) {
-          await saveCustomQuestion(page, 'underwriting-ticket', underwritingId, question);
-          applied.push({ section: 'ticketPageCustomQuestion', type: 'underwriting', formName: currentFormName, record: underwriting.title || 'Underwriting', question: question.question || 'Custom question' });
-        }
-      }
-      applied.push({ section: 'ticketPageRecord', type: 'underwriting', formName: currentFormName, name: underwriting.title || 'Underwriting' });
-    }
-
-    for (const selection of Array.isArray(pageConfig.selections) ? pageConfig.selections : []) {
-      const selectable = resolveSelectionSelectable(selection, createdTargets, ticketFormId);
-      if (selectable.warning) {
-        warnings.push({ section: 'ticketPageSelection', formName: currentFormName, name: selection.name || 'Selection', message: selectable.warning });
-      }
-      const selectionResult = await saveSelection(page, ticketFormId, selection, selectable);
-      applied.push({
-        section: 'ticketPageSelection',
-        formName: currentFormName,
-        name: selection.name || 'Selection',
-        id: selectionResult?.id || null,
-        showOn: selectable.label,
-      });
-    }
-
-    warnings.push(...collectTicketPageWarnings(pageConfig, currentFormName));
-  }
-
-  const firstFormName = plans[0]?.targetFormName || 'tix';
-  const publicUrl = ticketPagePublicUrl(baseUrl, eventSlug, firstFormName);
-  process.stderr.write(`[fallback] Ticket pages applied=${applied.length}, skipped=${skipped.length}, warnings=${warnings.length}\n`);
-  return { applied, skipped, warnings, publicUrl, primaryFormName: firstFormName };
-}
-
-function mapCreatedItemsByIndex(items, indexKey) {
-  return new Map(
-    (Array.isArray(items) ? items : [])
-      .filter((item) => item && item.id)
-      .map((item) => [Number(item[indexKey]), item]),
-  );
-}
-
-function resolveAttachedItemsForPage(page, itemConfig) {
-  const bulkIndexes = Array.isArray(page?.[itemConfig.bulkIndexKey]) ? page[itemConfig.bulkIndexKey] : [];
-  const exactIndexes = Array.isArray(page?.[itemConfig.exactIndexKey]) ? page[itemConfig.exactIndexKey] : [];
-  const bulkResolvedItems = bulkIndexes
-    .map((bulkIndex) => itemConfig.byBulkIndex.get(Number(bulkIndex)) || null)
-    .filter(Boolean);
-  const exactResolvedItems = exactIndexes
-    .map((exactIndex) => itemConfig.byExactIndex.get(Number(exactIndex)) || null)
-    .filter(Boolean);
-  return {
-    resolvedItems: [...bulkResolvedItems, ...exactResolvedItems],
-    missingBulkIndexes: bulkIndexes.filter((bulkIndex) => !itemConfig.byBulkIndex.has(Number(bulkIndex))),
-    missingExactIndexes: exactIndexes.filter((exactIndex) => !itemConfig.byExactIndex.has(Number(exactIndex))),
-  };
-}
-
-function buildTicketPageItemAttachmentPlans(ticketPages, quantityItems, donationItems) {
-  const pages = Array.isArray(ticketPages?.pages) ? ticketPages.pages : [];
-  const quantityConfig = {
-    type: 'quantity',
-    bulkIndexKey: 'quantityItemBulkIndexes',
-    exactIndexKey: 'quantityItemExactIndexes',
-    byBulkIndex: mapCreatedItemsByIndex(quantityItems, 'bulkIndex'),
-    byExactIndex: mapCreatedItemsByIndex(quantityItems, 'exactIndex'),
-  };
-  const donationConfig = {
-    type: 'donation',
-    bulkIndexKey: 'donationItemBulkIndexes',
-    exactIndexKey: 'donationItemExactIndexes',
-    byBulkIndex: mapCreatedItemsByIndex(donationItems, 'bulkIndex'),
-    byExactIndex: mapCreatedItemsByIndex(donationItems, 'exactIndex'),
-  };
-
-  return pages.flatMap((page, pageIndex) => {
-    const quantity = resolveAttachedItemsForPage(page, quantityConfig);
-    const donation = resolveAttachedItemsForPage(page, donationConfig);
-    return [{
-      pageIndex,
-      formName: String(page?.formName || '').trim() || 'tix',
-      resolvedItems: [...quantity.resolvedItems, ...donation.resolvedItems],
-      missingQuantityBulkIndexes: quantity.missingBulkIndexes,
-      missingQuantityExactIndexes: quantity.missingExactIndexes,
-      missingDonationBulkIndexes: donation.missingBulkIndexes,
-      missingDonationExactIndexes: donation.missingExactIndexes,
-    }];
-  });
-}
-
-async function applyQuantityItemTier(page, item, csrfToken) {
-  const tiers = Array.isArray(item?.quantity_tiers) ? item.quantity_tiers : [];
-  const applied = [];
-  const skipped = [];
-
-  for (const tier of tiers) {
-    const quantity = Math.max(1, Number(tier?.quantity) || 0);
-    const price = Math.max(0, Number(tier?.price) || 0);
-    if (!quantity) {
-      skipped.push({ section: 'quantityItemTier', itemId: String(item.id), reason: 'missing quantity' });
-      continue;
-    }
-
-    const result = await postAdminForm(page, '/ajax/admin/manage-items.php', {
-      action: 'set_item_quantity',
-      id: 'new',
-      quantity: String(quantity),
-      price: String(price),
-      item_id: String(item.id),
-    }, csrfToken ? { 'X-CSRF-TOKEN': csrfToken } : {});
-
-    if (result.status >= 400 || result.body?.success === false) {
-      throw new Error(result.body?.message || `Quantity tier save failed for item ${item.id}`);
-    }
-
-    applied.push({
-      section: 'quantityItemTier',
-      itemId: String(item.id),
-      itemName: item.item_name || 'Quantity item',
-      quantity,
-      price,
-    });
-  }
-
-  return { applied, skipped };
-}
-
-async function syncTicketPageItems(page, baseUrl, formName, resolvedItems) {
-  await page.goto(`${baseUrl}/admin/ticket_form.php?form_name=${encodeURIComponent(formName)}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('#onblur-form_title', { state: 'visible', timeout: 10000 });
-
-  const ticketFormId = await page.locator('#ticket-form-id').inputValue();
-  const itemIds = resolvedItems.map((item) => String(item.id));
-  const result = await page.evaluate(async ({ formId, ids }) => {
-    const body = new URLSearchParams();
-    body.append('action', 'sync-items');
-    body.append('formId', String(formId));
-    for (const id of ids) body.append('itemIds[]', String(id));
-
-    const response = await fetch('/ajax/admin/ticket-form.php', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: body.toString(),
-    });
-    const text = await response.text();
-    let json;
-    try {
-      json = JSON.parse(text);
-    } catch (_) {
-      json = { success: false, message: text };
-    }
-    return { status: response.status, body: json };
-  }, { formId: ticketFormId, ids: itemIds });
-
-  if (result.status >= 400 || result.body?.success === false) {
-    throw new Error(result.body?.message || `Quantity item sync failed for ticket page ${formName}`);
-  }
-
-  return {
-    section: 'ticketPageItems',
-    formName,
-    ticketFormId: String(ticketFormId),
-    itemIds,
-  };
-}
-
-async function applyPostItemConfig(payload) {
-  const playwright = requirePlaywright();
-  const browserType = playwright[payload.browser || 'chromium'];
-  if (!browserType?.launch) {
-    throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
-  }
-
-  const browser = await browserType.launch({
-    headless: !HEADED,
-    args: ['--ignore-certificate-errors'],
-  });
-  const page = await browser.newPage();
-
-  try {
-    await loginToAdminSession(page, payload);
-    await ensureSessionEventContext(page, payload);
-    const csrfToken = await fetchCsrfTokenFromButler(page, payload);
-    await switchToEvent(page, payload.baseUrl, payload.eventId);
-
-    const applied = [];
-    const skipped = [];
-    const warnings = [];
-    const quantityItems = Array.isArray(payload.quantityItems) ? payload.quantityItems : [];
-    const donationItems = Array.isArray(payload.donationItems) ? payload.donationItems : [];
-
-    for (const item of quantityItems) {
-      const result = await applyQuantityItemTier(page, item, csrfToken);
-      applied.push(...result.applied);
-      skipped.push(...result.skipped);
-    }
-
-    const plans = buildTicketPageItemAttachmentPlans(payload.ticketPages, quantityItems, donationItems);
-    for (const plan of plans) {
-      if (plan.missingQuantityBulkIndexes.length > 0) {
-        warnings.push({
-          section: 'ticketPageQuantityItems',
-          formName: plan.formName,
-          message: `Some selected bulk quantity items were not created: bulk indexes ${plan.missingQuantityBulkIndexes.join(', ')}`,
-        });
-      }
-      if (plan.missingQuantityExactIndexes.length > 0) {
-        warnings.push({
-          section: 'ticketPageQuantityItems',
-          formName: plan.formName,
-          message: `Some selected quantity items were not created: exact indexes ${plan.missingQuantityExactIndexes.join(', ')}`,
-        });
-      }
-      if (plan.missingDonationBulkIndexes.length > 0) {
-        warnings.push({
-          section: 'ticketPageDonationItems',
-          formName: plan.formName,
-          message: `Some selected bulk donation items were not created: bulk indexes ${plan.missingDonationBulkIndexes.join(', ')}`,
-        });
-      }
-      if (plan.missingDonationExactIndexes.length > 0) {
-        warnings.push({
-          section: 'ticketPageDonationItems',
-          formName: plan.formName,
-          message: `Some selected donation items were not created: exact indexes ${plan.missingDonationExactIndexes.join(', ')}`,
-        });
-      }
-
-      if (plan.resolvedItems.length === 0) continue;
-      applied.push(await syncTicketPageItems(page, payload.baseUrl, plan.formName, plan.resolvedItems));
-    }
-
-    return {
-      ok: true,
-      eventId: String(payload.eventId),
-      postItemConfig: { applied, skipped, warnings },
-    };
-  } finally {
-    await browser.close().catch(() => undefined);
-  }
-}
-
-/**
- * Create an event via the admin AJAX endpoint.
- *
- * Mirrors clickbid-tests/tests/setup/event-setup.spec.ts Phase 0:
- *   - Grabs CSRF token from a butler page meta tag
- *   - POSTs to /ajax/admin/organization/events.php with action=create-event
- *   - Parses the JSON response for the new event ID and slug
- */
 async function createEventViaAdmin(payload) {
   const playwright = requirePlaywright();
   const browserType = playwright[payload.browser || 'chromium'];
@@ -3681,16 +1257,16 @@ async function createEventViaAdmin(payload) {
     throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
   }
 
+  const headed = payload.headed === true || (payload.headed !== false && HEADED);
   const browser = await browserType.launch({
-    headless: !HEADED,
+    headless: !headed,
     args: ['--ignore-certificate-errors'],
   });
   const page = await browser.newPage();
 
   try {
-    await loginToAdminSession(page, payload);
+    await loginToAdminSession(page, payload, { headed });
     await ensureSessionEventContext(page, payload);
-    const csrfToken = await fetchCsrfTokenFromButler(page, payload);
 
     // ── Step 4: Create event via AJAX ──────────────────────────────────
     // POST to /ajax/admin/organization/events.php with action=create-event.
@@ -3752,9 +1328,7 @@ async function createEventViaAdmin(payload) {
           throw new Error(await describeFailedEventCreation(page, payload, `${failureMessage} Wizard fallback also failed: ${wizardError.message}`));
         }
       }
-    }
-
-    if (!createEventResponse.ok()) {
+    } else if (!createEventResponse.ok()) {
       const failureMessage = `AJAX event creation failed with HTTP ${createEventResponse.status()}: ${JSON.stringify(result)}`;
       const recovered = await recoverCreatedEventFromFailedAdminResponse(page, payload, failureMessage);
       if (!recovered) {
@@ -3788,34 +1362,20 @@ async function createEventViaAdmin(payload) {
       );
     }
 
-    let auctionSettingsResult = null;
-    if (payload.auctionSettings && payload.auctionSettings.enabled !== false) {
-      auctionSettingsResult = await applyAuctionSettings(page, payload.baseUrl, eventId, eventSlug, payload.auctionSettings);
-    }
-
-    let ticketPagesResult = null;
-    if (payload.ticketPages && payload.ticketPages.enabled) {
-      ticketPagesResult = await applyTicketPages(page, payload.baseUrl, eventId, eventSlug, payload.ticketPages);
-    }
     return {
       ok: true,
       eventId,
       eventSlug,
       eventName: payload.event.name,
       adminUrl: `${payload.baseUrl}/events/${eventSlug}`,
-      publicUrl: ticketPagesResult?.publicUrl || ticketPagePublicUrl(payload.baseUrl, eventSlug),
-      auctionSettings: auctionSettingsResult,
-      ticketPages: ticketPagesResult,
+      publicUrl: ticketPagePublicUrl(payload.baseUrl, eventSlug),
     };
   } catch (err) {
     // Screenshot on failure for diagnostics
-    const pathMod = require('path');
-    const logDir = LOG_DIR;
     try {
-      const fs = require('fs');
-      if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+      fs.mkdirSync(LOG_DIR, { recursive: true });
       const ts = new Date().toISOString().replace(/[:.]/g, '-');
-      const screenshotPath = pathMod.join(logDir, `fallback-failure-${ts}.png`);
+      const screenshotPath = path.join(LOG_DIR, `fallback-failure-${ts}.png`);
       await page.screenshot({ path: screenshotPath, fullPage: true });
       process.stderr.write(`\n[Screenshot saved: ${screenshotPath}]\n`);
     } catch (_) {
@@ -3854,40 +1414,23 @@ async function applyStandalonePostCreateActivity(payload) {
     throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
   }
 
-  const pca = payload.postCreateActivity || {};
-  const needsAdminSession = !(
-    payload.skipAdminLogin
-    && payload.publicTicketUrl
-    && !pca.auctionActivity?.enabled
-    && !pca.donationActivity?.enabled
-    && !pca.butlerCheckouts?.enabled
-  );
-
+  const headed = payload.headed === true || (payload.headed !== false && HEADED);
   const browser = await launchCheckoutBrowser(browserType, {
-    headed: HEADED || Boolean(payload.headed),
+    headed,
     captchaRun: Boolean(payload.requiresInteractiveRecaptcha),
   });
-  const page = await browser.newPage();
 
   try {
-    if (needsAdminSession) {
-      await loginToAdminSession(page, payload);
-      await ensureSessionEventContext(page, payload);
-      await switchToEvent(page, payload.baseUrl, payload.eventId);
-    } else {
-      process.stderr.write(`[fallback] Skipping admin login for scoped public ticket checkout: ${payload.publicTicketUrl}\n`);
-    }
+    process.stderr.write(`[fallback] Running browser CC ticket checkout: ${payload.publicTicketUrl || payload.eventSlug}\n`);
     const result = await applyPostCreateActivity(
-      page,
+      null,
       payload.baseUrl,
       payload.eventSlug,
       payload.postCreateActivity,
       payload.ticketPages,
-      payload.bidders,
-      payload.items,
       {
+        browser,
         publicTicketUrl: payload.publicTicketUrl || '',
-        skipDirectStripe: Boolean(payload.skipDirectStripe),
         requiresInteractiveRecaptcha: Boolean(payload.requiresInteractiveRecaptcha),
         purchaseOrdinals: payload.purchaseOrdinals || null,
       },
@@ -3903,10 +1446,34 @@ async function applyStandalonePostCreateActivity(payload) {
   }
 }
 
+// Opens a headed browser ONLY for interactive 2FA login, saves session cookies
+// the instant verification succeeds, and closes the window immediately so
+// admin-http.cjs can run event creation and setup over HTTP.
+async function captureAdminSession(payload) {
+  const playwright = requirePlaywright();
+  const browserType = playwright[payload.browser || 'chromium'];
+  if (!browserType?.launch) {
+    throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
+  }
+
+  const browser = await browserType.launch({
+    headless: false,
+    args: ['--ignore-certificate-errors'],
+  });
+  const page = await browser.newPage();
+
+  try {
+    await loginToAdminSession(page, payload, { selectOrg: false, headed: true });
+    return { ok: true, sessionSaved: true };
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+}
+
 async function main() {
   const payload = JSON.parse(await readStdin());
-  const result = payload.action === 'post-item-config'
-    ? await applyPostItemConfig(payload)
+  const result = payload.action === 'capture-session'
+    ? await captureAdminSession(payload)
     : payload.action === 'post-create-activity'
       ? await applyStandalonePostCreateActivity(payload)
       : await createEventViaAdmin(payload);
@@ -3921,11 +1488,8 @@ if (require.main === module) {
 }
 
 module.exports = {
-  applyAuctionSettings,
-  applyPostItemConfig,
   applyStandalonePostCreateActivity,
-  applyQuantityItemTier,
-  assignExistingMerchantAccount,
+  captureAdminSession,
   buildAuctionActivityPools,
   buildCheckoutPerson,
   buildTicketPurchaseRequestData,
@@ -3933,12 +1497,7 @@ module.exports = {
   buildTicketPurchaseExecutionPlan,
   buildButlerCheckoutPlan,
   buildButlerCheckoutPostData,
-  applyButlerCheckouts,
-  readCustomPaymentTypeIds,
-  fetchButlerBidderSummary,
-  scrapeButlerCheckoutPage,
   buildTicketPageItemAttachmentPlans,
-  createBidderSessionCache,
   createReusableCheckoutWorkerPool,
   createTemporaryCheckoutPage,
   shouldBlockNonEssentialResource,
@@ -3947,7 +1506,6 @@ module.exports = {
   filterPostCreateAuctionItems,
   filterPostCreateDonationItems,
   resolveTicketPurchasePaymentSupport,
-  seedCustomPaymentTypes,
   navigateTicketPurchaseSection,
   shouldUseBrowserCheckout,
   assignDonationFlags,
@@ -3956,18 +1514,8 @@ module.exports = {
   API_TICKET_PURCHASE_CONCURRENCY,
   CREDIT_CARD_TICKET_PURCHASE_CONCURRENCY,
   createEventViaAdmin,
-  ensureSessionEventContext,
-  fetchCsrfTokenFromButler,
   findOrganizationEventBySlug,
   readOrganizationEventsSummary,
-  loginToAdminSession,
-  main,
-  readStdin,
-  setInputValue,
-  setSelectValue,
-  syncTicketPageItems,
-  switchToEvent,
-  waitForLoginOutcome,
   requirePlaywright,
   resolvePlaywrightCandidate,
   buildTicketPagePlans,

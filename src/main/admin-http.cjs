@@ -4,24 +4,34 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  PAYMENT_METHOD_IDS,
+  toDateOnly,
+  safeDecodeUriComponent,
+  adminSessionFileName,
+  scrapeCsrfMeta,
+  mapWithConcurrency,
+  withRetry,
   buildTicketPageItemAttachmentPlans,
   buildTicketPagePlans,
+  ticketPagePublicUrl,
+  extractCreatedTicketId,
   resolveSelectionSelectable,
   buildTicketPurchaseSeedData,
   buildTicketPurchaseRequestData,
   buildTicketPurchaseExecutionPlan,
   buildButlerCheckoutPlan,
   buildButlerCheckoutPostData,
+  buildBidderDisplayName,
   buildAuctionActivityPools,
   chooseBidderForAuctionItem,
   filterPostCreateAuctionItems,
   filterPostCreateDonationItems,
+  randomIntInclusive,
   resolvePostCreatePurchaseTarget,
   resolvePostCreatePurchaseTargetForOrdinal,
   resolveTicketPurchasePaymentSupport,
   assignDonationFlags,
-  withRetry,
-} = require('../../browser-fallback.cjs');
+} = require('./clickbid-helpers.cjs');
 
 // ponytail: per-request ceiling so a stalled admin fetch can't hang event creation
 // indefinitely; raise if a real admin call legitimately runs longer.
@@ -31,7 +41,6 @@ const QUANTITY_TIER_CONCURRENCY = 4;
 const TICKET_RECORD_CONCURRENCY = 4;
 const TICKET_PURCHASE_HTTP_CONCURRENCY = 6;
 const POST_CREATE_ACTIVITY_CONCURRENCY = 4;
-const PAYMENT_METHOD_IDS = Object.freeze({ credit_card: 1, check: 2, cash: 5, invoice: 8 });
 
 function createJar() {
   const jar = new Map();
@@ -55,25 +64,7 @@ function createJar() {
   };
 }
 
-async function mapWithConcurrency(items, concurrency, worker) {
-  const list = Array.isArray(items) ? items : [];
-  if (list.length === 0) return [];
-  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || 1));
-  const results = new Array(list.length);
-  let nextIndex = 0;
-  const runWorker = async () => {
-    while (true) {
-      const idx = nextIndex;
-      nextIndex += 1;
-      if (idx >= list.length) return;
-      results[idx] = await worker(list[idx], idx);
-    }
-  };
-  await Promise.all(Array.from({ length: limit }, () => runWorker()));
-  return results;
-}
-
-function assertAllowed(urlStr, allowlist) {
+function assertAllowed(urlStr, allowlist, { allowSubdomains = false } = {}) {
   // Fail closed: admin requests carry credentials, so refuse unless a real allowlist is present.
   if (!allowlist || typeof allowlist.has !== 'function' || allowlist.size === 0) {
     throw new Error('Refusing admin HTTP request: no ClickBid host allowlist configured.');
@@ -82,7 +73,14 @@ function assertAllowed(urlStr, allowlist) {
   try { url = new URL(urlStr); } catch (_) { url = null; }
   if (!url || url.protocol !== 'https:') throw new Error(`Refusing non-HTTPS admin target '${urlStr}'.`);
   const host = url.hostname || '';
-  if (!host || !allowlist.has(host)) throw new Error(`Host '${host || '(unknown)'}' is not an allowed ClickBid target.`);
+  if (!host) throw new Error("Host '(unknown)' is not an allowed ClickBid target.");
+  if (allowlist.has(host)) return;
+  if (allowSubdomains) {
+    for (const allowed of allowlist) {
+      if (host.endsWith(`.${allowed}`)) return;
+    }
+  }
+  throw new Error(`Host '${host}' is not an allowed ClickBid target.`);
 }
 
 function scrapeLoginForm(html) {
@@ -116,21 +114,19 @@ function scrapeOrgForm(html) {
     action: (form.match(/action=["']([^"']*)["']/i) || [])[1] || '/admin/organization.php',
     hidden,
     selectName: selectM ? selectM[1] : null,
-    options: selectM ? [...selectM[0].matchAll(/value=["']([^"']*)["']/gi)].map((m) => m[1]).filter(Boolean) : [],
-    hasSearch: /id=["']search-organization["']/i.test(form),
   };
 }
 
-function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = createJar() }) {
+function buildSessionRequester({ fetchImpl = fetch, baseUrl, allowlist, jar = createJar(), allowSubdomains = false }) {
   const base = String(baseUrl).replace(/\/$/, '');
 
   const raw = async (url, { method = 'GET', form, json, headers = {} } = {}) => {
-    assertAllowed(url, allowlist);
+    assertAllowed(url, allowlist, { allowSubdomains });
     const reqHeaders = {
       ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
       ...(json !== undefined ? { 'Content-Type': 'application/json', Accept: 'application/json' } : {}),
       ...headers,
-      Cookie: jar.header(),
+      ...(jar.size() > 0 ? { Cookie: jar.header() } : {}),
     };
     const body = json !== undefined
       ? JSON.stringify(json)
@@ -169,12 +165,14 @@ function isLoginOrOrgBounce(resp) {
     || /type=["']password["']/i.test(resp?.body || '');
 }
 
-function loadSavedPlaywrightCookies(sessionDir, baseUrl) {
+function loadSavedPlaywrightCookies(sessionDir, baseUrl, adminEmail) {
   if (!sessionDir || !baseUrl) return null;
   let host;
   try { host = new URL(baseUrl).hostname; } catch (_) { return null; }
-  const filePath = path.join(sessionDir, `admin-session-${host}.json`);
-  if (!fs.existsSync(filePath)) return null;
+  const scopedPath = path.join(sessionDir, adminSessionFileName(host, adminEmail));
+  const legacyPath = path.join(sessionDir, `admin-session-${host}.json`);
+  const filePath = fs.existsSync(scopedPath) ? scopedPath : (fs.existsSync(legacyPath) ? legacyPath : null);
+  if (!filePath) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const cookies = Array.isArray(parsed?.cookies) ? parsed.cookies : [];
@@ -193,8 +191,8 @@ function loadSavedPlaywrightCookies(sessionDir, baseUrl) {
   }
 }
 
-async function tryResumeSavedSession({ fetchImpl = fetch, baseUrl, organizationId, allowlist, sessionDir }) {
-  const jar = loadSavedPlaywrightCookies(sessionDir, baseUrl);
+async function tryResumeSavedSession({ fetchImpl = fetch, baseUrl, organizationId, adminEmail, allowlist, sessionDir }) {
+  const jar = loadSavedPlaywrightCookies(sessionDir, baseUrl, adminEmail);
   if (!jar) return null;
   const session = buildSessionRequester({ fetchImpl, baseUrl, allowlist, jar });
   try {
@@ -202,21 +200,43 @@ async function tryResumeSavedSession({ fetchImpl = fetch, baseUrl, organizationI
     if (/\/admin\/login\.php/i.test(probe.url) || /type=["']password["']/i.test(probe.body)) {
       return null;
     }
+    let finalBody = probe.body;
     if (/select-organization/i.test(probe.url)) {
       const of = scrapeOrgForm(probe.body);
       const orgAction = new URL(of.action, probe.url).href;
       const field = of.selectName || 'organization-id';
       const afterOrg = await session.request('POST', orgAction, { form: { ...of.hidden, [field]: String(organizationId) } });
       if (/select-organization/i.test(afterOrg.url) || /\/admin\/login\.php/i.test(afterOrg.url)) return null;
+      finalBody = afterOrg.body;
     }
-    return { jar: session.jar, request: session.request, base: session.base };
+    return {
+      jar: session.jar,
+      request: session.request,
+      base: session.base,
+      organizationId: String(organizationId || ''),
+      laravelCsrf: scrapeCsrfMeta(finalBody),
+    };
   } catch (_) {
     return null;
   }
 }
 
-async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPassword, organizationId, allowlist }) {
-  const { jar, raw, request, base } = buildSessionRequester({ fetchImpl, baseUrl, allowlist });
+async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPassword, organizationId, allowlist, sessionDir }) {
+  // Preserve persistent saved cookies (such as ClickBid's `trusted-device-*` 2FA
+  // trust cookie) while dropping any stale PHPSESSID so GET /admin/login.php always
+  // yields a clean login form without re-triggering 2FA SMS/email codes.
+  const savedJar = loadSavedPlaywrightCookies(sessionDir, baseUrl, adminEmail);
+  const jar = createJar();
+  if (savedJar) {
+    for (const pair of savedJar.header().split('; ')) {
+      const idx = pair.indexOf('=');
+      if (idx <= 0) continue;
+      const name = pair.slice(0, idx);
+      if (/^phpsessid$/i.test(name)) continue;
+      jar.set(name, pair.slice(idx + 1));
+    }
+  }
+  const { raw, request, base } = buildSessionRequester({ fetchImpl, baseUrl, allowlist, jar });
 
   // 1. GET login page (csrf + session cookie)
   const loginUrl = `${base}/admin/login.php`;
@@ -228,6 +248,11 @@ async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPasswor
   const afterLogin = await request('POST', action, {
     form: { ...form.inputs, [form.userField]: adminEmail, [form.passField]: adminPassword },
   });
+  if (/enter token sent to/i.test(afterLogin.body || '') || /two[-_]?factor|2fa/i.test(afterLogin.url || '')) {
+    const err = new Error('Admin login requires 2FA verification.');
+    err.requires2FA = true;
+    throw err;
+  }
   if (/\/admin\/login\.php/i.test(afterLogin.url) || /type=["']password["']/i.test(afterLogin.body)) {
     throw new Error(`Admin login failed: landed on ${afterLogin.url}`);
   }
@@ -264,14 +289,15 @@ function createSessionPool({ ttlMs = SESSION_TTL_MS, sessionDir = null } = {}) {
       return existing;
     }
     const dir = opts.sessionDir !== undefined ? opts.sessionDir : sessionDir;
-    const resumed = await tryResumeSavedSession({
+    const resumed = opts.skipResume ? null : await tryResumeSavedSession({
       fetchImpl: opts.fetchImpl,
       baseUrl: opts.baseUrl,
       organizationId: opts.organizationId,
+      adminEmail: opts.adminEmail,
       allowlist: opts.allowlist,
       sessionDir: dir,
     });
-    const session = resumed || await adminLogin(opts);
+    const session = resumed || await adminLogin({ ...opts, sessionDir: dir });
     const entry = { session, createdAt: Date.now(), activeEventId: null };
     cache.set(key, entry);
     return entry;
@@ -281,11 +307,7 @@ function createSessionPool({ ttlMs = SESSION_TTL_MS, sessionDir = null } = {}) {
     cache.delete(keyFor(opts));
   }
 
-  function clear() {
-    cache.clear();
-  }
-
-  return { acquire, invalidate, clear };
+  return { acquire, invalidate };
 }
 
 const defaultSessionPool = createSessionPool();
@@ -306,7 +328,7 @@ async function withAdminSession(opts, fn) {
   } catch (err) {
     if (!err || !err.sessionExpired) throw err;
     pool.invalidate(opts);
-    const fresh = await pool.acquire({ ...opts, sessionDir: null });
+    const fresh = await pool.acquire({ ...opts, skipResume: true });
     return fn(fresh);
   }
 }
@@ -325,11 +347,6 @@ async function ensureActiveEvent(entry, eventId) {
   entry.activeEventId = targetId;
 }
 
-function toDateOnly(value) {
-  if (!value) return '';
-  const s = String(value);
-  return s.length >= 10 ? s.slice(0, 10) : s;
-}
 function digitsOnly(value) { return String(value || '').replace(/\D/g, ''); }
 
 function parseEventResult(body) {
@@ -419,21 +436,6 @@ function parseJsonSafe(body) {
   try { return JSON.parse(String(body || '')); } catch (_) { return { success: false, message: String(body || '') }; }
 }
 
-function ticketPagePublicUrl(baseUrl, eventSlug, formName) {
-  const slug = String(eventSlug || '').trim();
-  if (!slug || !baseUrl) return '';
-  try {
-    const parsed = new URL(String(baseUrl).replace(/\/$/, ''));
-    parsed.hostname = `${slug}.${parsed.hostname}`;
-    parsed.pathname = formName && formName !== 'tix' ? `/${String(formName).replace(/^\/+/, '')}` : '/';
-    parsed.search = '';
-    parsed.hash = '';
-    return String(parsed).replace(/\/$/, '');
-  } catch (_) {
-    return '';
-  }
-}
-
 async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
   const requested = settings || {};
   if (requested.enabled === false) {
@@ -492,9 +494,10 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
   const form = { ...scraped.values };
   // Never wipe an existing payment processor if <select name="pay_method_id"> omitted or left it blank.
   if (!form.pay_method_id || form.pay_method_id === '0') {
-    const orgPayMethodMatch = String(pageResp.body || '').match(/id=["']org-pay_method_id["'][^>]*value=["'](\d+)["']/i);
-    if (orgPayMethodMatch && Number(orgPayMethodMatch[1]) > 0) {
-      form.pay_method_id = orgPayMethodMatch[1];
+    const orgPayMethodTag = String(pageResp.body || '').match(/<input\b[^>]*\bid=["']org-pay_method_id["'][^>]*>/i)?.[0] || '';
+    const orgPayMethodVal = getAttr(orgPayMethodTag, 'value');
+    if (orgPayMethodVal && /^\d+$/.test(orgPayMethodVal) && Number(orgPayMethodVal) > 0) {
+      form.pay_method_id = orgPayMethodVal;
     }
   }
   const boolVal = (v) => (v ? '1' : '0');
@@ -609,7 +612,7 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
       if (csrf) session.laravelCsrf = csrf;
     }
     const xsrfCookie = session.jar.get('XSRF-TOKEN');
-    const xsrfHeader = xsrfCookie ? decodeURIComponent(xsrfCookie) : csrf;
+    const xsrfHeader = safeDecodeUriComponent(xsrfCookie);
     for (const name of requested.customPaymentTypes) {
       try {
         const r = await session.request('POST', `${base}/app/public/admin/${eventSlug}/custom-payment-types`, {
@@ -635,12 +638,6 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
   }
 
   return { applied, skipped, warnings };
-}
-
-function extractCreatedTicketId(body) {
-  const json = parseJsonSafe(body);
-  const ticket = Array.isArray(json.ticket) ? json.ticket[0] : json.ticket;
-  return ticket?.id ? String(ticket.id) : null;
 }
 
 async function httpSaveCustomQuestion(session, targetType, targetId, question) {
@@ -718,6 +715,7 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
   const applied = [];
   const skipped = [];
   const warnings = [];
+  let firstCreatedFormName = '';
 
   for (const plan of plans) {
     const pageConfig = plan.page || {};
@@ -764,12 +762,16 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
       const body = parseJsonSafe(r.body);
       if (r.status >= 400 || (body.resultCode && body.resultCode !== '001')) {
         warnings.push({ section: 'ticketPageSettings', formName: targetFormName, message: body.reason || body.message || `post_ticket_form failed (HTTP ${r.status})` });
+        formValues.form_name = currentFormName;
       } else {
         if (needsRename) applied.push({ section: 'ticketPageForm', action: 'rename', from: currentFormName, to: targetFormName });
         applied.push({ section: 'ticketPageSettings', formName: targetFormName, selector: '#onblur-form_title', applied: true, value: targetTitle });
+        currentFormName = targetFormName;
       }
+    } else {
+      currentFormName = targetFormName;
     }
-    currentFormName = targetFormName;
+    if (!firstCreatedFormName) firstCreatedFormName = currentFormName;
 
     const toggleOverrides = [
       ['no_link', '#onchange-no_link', settings.allowGuestUpdates ? '1' : '0'],
@@ -808,113 +810,85 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
 
     // 3. Create individual, sponsor, and underwriting records + their custom questions
     const createdTargets = { individual: [], sponsor: [], underwriting: [] };
-
-    const individualList = Array.isArray(pageConfig.individualTickets) ? pageConfig.individualTickets : [];
-    const individualResults = await mapWithConcurrency(individualList, recordConcurrency, async (ticket) => {
-      const name = String(ticket.name || 'Ticket');
-      const r = await session.request('POST', `${base}/ajax/post_individual_ticket.php`, {
-        form: {
-          id: '',
-          ticket_form_id: String(ticketFormId),
-          name,
-          price: String(ticket.price ?? 0),
-          fmv: String(ticket.fairMarketValue ?? 0),
-          qty: String(ticket.ticketsPerPurchase ?? 1),
+    const recordSpecs = [
+      {
+        type: 'individual',
+        questionTargetType: 'individual-ticket',
+        endpoint: 'post_individual_ticket.php',
+        items: Array.isArray(pageConfig.individualTickets) ? pageConfig.individualTickets : [],
+        labelFor: (t) => String(t.name || 'Ticket'),
+        formFor: (t, label) => ({
+          name: label,
+          qty: String(t.ticketsPerPurchase ?? 1),
           drop_down: '10',
-          availability: String(ticket.availability ?? 0),
-          hide_availability: '1',
-          sold_out: '0',
-          visible: ticket.visible === false ? '0' : '1',
-          sold_out_message: '',
-          bullets: '',
-        },
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      });
-      const ticketId = extractCreatedTicketId(r.body);
-      const qApplied = [];
-      if (ticketId) {
-        for (const q of Array.isArray(ticket.customQuestions) ? ticket.customQuestions : []) {
-          await httpSaveCustomQuestion(session, 'individual-ticket', ticketId, q);
-          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'individual', formName: currentFormName, record: name, question: q.question || 'Custom question' });
-        }
-      }
-      return { id: ticketId, name, qApplied };
-    });
-    for (const res of individualResults) {
-      if (res.id) createdTargets.individual.push({ id: res.id, name: res.name });
-      applied.push(...res.qApplied);
-      applied.push({ section: 'ticketPageRecord', type: 'individual', formName: currentFormName, name: res.name });
-    }
+        }),
+      },
+      {
+        type: 'sponsor',
+        questionTargetType: 'sponsor-ticket',
+        endpoint: 'post_sponsor_ticket.php',
+        items: Array.isArray(pageConfig.sponsors) ? pageConfig.sponsors : [],
+        labelFor: (s) => String(s.title || 'Sponsor'),
+        formFor: (s, label) => ({
+          title: label,
+          ticket: String(s.ticketsPerPurchase ?? 0),
+        }),
+      },
+      {
+        type: 'underwriting',
+        questionTargetType: 'underwriting-ticket',
+        endpoint: 'post_underwriting_ticket.php',
+        items: Array.isArray(pageConfig.underwriting) ? pageConfig.underwriting : [],
+        labelFor: (u) => String(u.title || 'Underwriting'),
+        formFor: (_u, label) => ({ title: label }),
+      },
+    ];
 
-    const sponsorList = Array.isArray(pageConfig.sponsors) ? pageConfig.sponsors : [];
-    const sponsorResults = await mapWithConcurrency(sponsorList, recordConcurrency, async (sponsor) => {
-      const title = String(sponsor.title || 'Sponsor');
-      const r = await session.request('POST', `${base}/ajax/post_sponsor_ticket.php`, {
-        form: {
-          id: '',
-          ticket_form_id: String(ticketFormId),
-          title,
-          price: String(sponsor.price ?? 0),
-          fmv: String(sponsor.fairMarketValue ?? 0),
-          ticket: String(sponsor.ticketsPerPurchase ?? 0),
-          availability: String(sponsor.availability ?? 0),
-          hide_availability: '1',
-          sold_out: '0',
-          visible: sponsor.visible === false ? '0' : '1',
-          sold_out_message: '',
-          bullets: '',
-        },
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      });
-      const sponsorId = extractCreatedTicketId(r.body);
-      const qApplied = [];
-      if (sponsorId) {
-        for (const q of Array.isArray(sponsor.customQuestions) ? sponsor.customQuestions : []) {
-          await httpSaveCustomQuestion(session, 'sponsor-ticket', sponsorId, q);
-          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'sponsor', formName: currentFormName, record: title, question: q.question || 'Custom question' });
+    for (const spec of recordSpecs) {
+      const results = await mapWithConcurrency(spec.items, recordConcurrency, async (rec) => {
+        const label = spec.labelFor(rec);
+        const r = await session.request('POST', `${base}/ajax/${spec.endpoint}`, {
+          form: {
+            id: '',
+            ticket_form_id: String(ticketFormId),
+            ...spec.formFor(rec, label),
+            price: String(rec.price ?? 0),
+            fmv: String(rec.fairMarketValue ?? 0),
+            availability: String(rec.availability ?? 0),
+            hide_availability: '1',
+            sold_out: '0',
+            visible: rec.visible === false ? '0' : '1',
+            sold_out_message: '',
+            bullets: '',
+          },
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const body = parseJsonSafe(r.body);
+        const recId = extractCreatedTicketId(r.body);
+        const failed = r.status >= 400 || (body.resultCode && body.resultCode !== '001') || !recId;
+        const qApplied = [];
+        if (!failed) {
+          for (const q of Array.isArray(rec.customQuestions) ? rec.customQuestions : []) {
+            await httpSaveCustomQuestion(session, spec.questionTargetType, recId, q);
+            qApplied.push({ section: 'ticketPageCustomQuestion', type: spec.type, formName: currentFormName, record: label, question: q.question || 'Custom question' });
+          }
         }
-      }
-      return { id: sponsorId, name: title, qApplied };
-    });
-    for (const res of sponsorResults) {
-      if (res.id) createdTargets.sponsor.push({ id: res.id, name: res.name });
-      applied.push(...res.qApplied);
-      applied.push({ section: 'ticketPageRecord', type: 'sponsor', formName: currentFormName, name: res.name });
-    }
-
-    const underwritingList = Array.isArray(pageConfig.underwriting) ? pageConfig.underwriting : [];
-    const underwritingResults = await mapWithConcurrency(underwritingList, recordConcurrency, async (uw) => {
-      const title = String(uw.title || 'Underwriting');
-      const r = await session.request('POST', `${base}/ajax/post_underwriting_ticket.php`, {
-        form: {
-          id: '',
-          ticket_form_id: String(ticketFormId),
-          title,
-          price: String(uw.price ?? 0),
-          fmv: String(uw.fairMarketValue ?? 0),
-          availability: String(uw.availability ?? 0),
-          hide_availability: '1',
-          sold_out: '0',
-          visible: uw.visible === false ? '0' : '1',
-          sold_out_message: '',
-          bullets: '',
-        },
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        return {
+          id: failed ? null : recId,
+          name: label,
+          qApplied,
+          error: failed ? (body.reason || body.message || `${spec.endpoint.replace('.php', '')} failed (HTTP ${r.status})`) : null,
+        };
       });
-      const uwId = extractCreatedTicketId(r.body);
-      const qApplied = [];
-      if (uwId) {
-        for (const q of Array.isArray(uw.customQuestions) ? uw.customQuestions : []) {
-          await httpSaveCustomQuestion(session, 'underwriting-ticket', uwId, q);
-          qApplied.push({ section: 'ticketPageCustomQuestion', type: 'underwriting', formName: currentFormName, record: title, question: q.question || 'Custom question' });
+      for (const res of results) {
+        if (res.error) {
+          warnings.push({ section: 'ticketPageRecord', type: spec.type, formName: currentFormName, name: res.name, message: res.error });
+          continue;
         }
+        createdTargets[spec.type].push({ id: res.id, name: res.name });
+        applied.push(...res.qApplied);
+        applied.push({ section: 'ticketPageRecord', type: spec.type, formName: currentFormName, name: res.name });
       }
-      return { id: uwId, name: title, qApplied };
-    });
-    for (const res of underwritingResults) {
-      if (res.id) createdTargets.underwriting.push({ id: res.id, name: res.name });
-      applied.push(...res.qApplied);
-      applied.push({ section: 'ticketPageRecord', type: 'underwriting', formName: currentFormName, name: res.name });
     }
 
     // 4. Selections
@@ -951,7 +925,7 @@ async function httpApplyTicketPages(entry, eventId, eventSlug, ticketPages, { re
     }
   }
 
-  const firstFormName = plans[0]?.targetFormName || 'tix';
+  const firstFormName = firstCreatedFormName || plans[0]?.targetFormName || 'tix';
   const publicUrl = ticketPagePublicUrl(base, eventSlug, firstFormName);
   return { applied, skipped, warnings, publicUrl, primaryFormName: firstFormName };
 }
@@ -1011,23 +985,7 @@ async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionP
     }
     const eventSlug = json.slug ?? json.data?.slug ?? e.slug;
 
-    let auctionSettingsResult = null;
-    if (payload.auctionSettings && payload.auctionSettings.enabled !== false) {
-      try {
-        auctionSettingsResult = await httpApplyAuctionSettings(entry, id, eventSlug, payload.auctionSettings);
-      } catch (error) {
-        auctionSettingsResult = { applied: [], skipped: [], warnings: [{ section: 'auctionSettings', message: error.message }] };
-      }
-    }
-
-    let ticketPagesResult = null;
-    if (payload.ticketPages && payload.ticketPages.enabled) {
-      try {
-        ticketPagesResult = await httpApplyTicketPages(entry, id, eventSlug, payload.ticketPages);
-      } catch (error) {
-        ticketPagesResult = { applied: [], skipped: [], warnings: [{ section: 'ticketPages', message: error.message }] };
-      }
-    }
+    const { auctionSettings: auctionSettingsResult, ticketPages: ticketPagesResult } = await applyEventSetupWithEntry(entry, id, eventSlug, payload);
 
     return {
       ok: true,
@@ -1042,9 +1000,43 @@ async function httpCreateEvent(payload, { fetchImpl = fetch, allowlist, sessionP
   });
 }
 
-function scrapeCsrfMeta(html) {
-  return (html.match(/<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']*)["']/i)
-    || html.match(/<meta[^>]*content=["']([^"']*)["'][^>]*name=["']csrf-token["']/i) || [])[1] || '';
+async function applyEventSetupWithEntry(entry, eventId, eventSlug, payload) {
+  let auctionSettingsResult = null;
+  if (payload.auctionSettings && payload.auctionSettings.enabled !== false) {
+    try {
+      auctionSettingsResult = await httpApplyAuctionSettings(entry, eventId, eventSlug, payload.auctionSettings);
+    } catch (error) {
+      auctionSettingsResult = { applied: [], skipped: [], warnings: [{ section: 'auctionSettings', message: error.message }] };
+    }
+  }
+
+  let ticketPagesResult = null;
+  if (payload.ticketPages && payload.ticketPages.enabled) {
+    try {
+      ticketPagesResult = await httpApplyTicketPages(entry, eventId, eventSlug, payload.ticketPages);
+    } catch (error) {
+      ticketPagesResult = { applied: [], skipped: [], warnings: [{ section: 'ticketPages', message: error.message }] };
+    }
+  }
+
+  return { auctionSettings: auctionSettingsResult, ticketPages: ticketPagesResult };
+}
+
+async function httpApplyEventSetup(payload, { fetchImpl = fetch, allowlist, sessionPool, sessionDir } = {}) {
+  const base = String(payload.baseUrl).replace(/\/$/, '');
+  const eventId = String(payload.eventId);
+  const eventSlug = String(payload.eventSlug || payload.event?.slug || '');
+  return withAdminSession({
+    fetchImpl, baseUrl: base, adminEmail: payload.adminEmail, adminPassword: payload.adminPassword,
+    organizationId: payload.organizationId, allowlist, sessionPool, sessionDir,
+  }, async (entry) => {
+    const { auctionSettings, ticketPages } = await applyEventSetupWithEntry(entry, eventId, eventSlug, payload);
+    return {
+      auctionSettings,
+      ticketPages,
+      publicUrl: ticketPages?.publicUrl || ticketPagePublicUrl(base, eventSlug),
+    };
+  });
 }
 
 function scrapeTicketFormId(html) {
@@ -1091,8 +1083,7 @@ async function httpApplyPostItemConfig(payload, { fetchImpl = fetch, allowlist, 
       const r = await postForm(`${base}/ajax/admin/manage-items.php`, {
         action: 'set_item_quantity', id: 'new', quantity: String(quantity), price: String(price), item_id: String(item.id),
       });
-      let ok = false;
-      if (r.status < 400) { try { ok = JSON.parse(r.body)?.success !== false; } catch (_) { ok = false; } }
+      const ok = r.status < 400 && parseJsonSafe(r.body)?.success !== false;
       if (!ok) {
         return { warning: { section: 'quantityItemTier', itemId: String(item.id), message: `tier save failed (HTTP ${r.status})` } };
       }
@@ -1114,8 +1105,7 @@ async function httpApplyPostItemConfig(payload, { fetchImpl = fetch, allowlist, 
       body.append('formId', String(formId));
       for (const it of plan.resolvedItems) body.append('itemIds[]', String(it.id));
       const r = await postForm(`${base}/ajax/admin/ticket-form.php`, body);
-      let ok = false;
-      if (r.status < 400) { try { ok = JSON.parse(r.body)?.success !== false; } catch (_) { ok = false; } }
+      const ok = r.status < 400 && parseJsonSafe(r.body)?.success !== false;
       if (!ok) warnings.push({ section: 'ticketPageItems', formName: plan.formName, message: `sync-items failed (HTTP ${r.status})` });
       else applied.push({ section: 'ticketPageItems', formName: plan.formName, itemCount: plan.resolvedItems.length });
     }
@@ -1166,7 +1156,8 @@ function scrapePublicTicketFormSnapshot(html, publicUrl = '') {
   const stripeFormTag = raw.match(/<[^>]*\bid=["']stripe-payment-form["'][^>]*>/i)?.[0] || '';
   const stripeDs = extractDataset(stripeFormTag);
 
-  const containers = raw.match(/<article\b[^>]*\bticket-container\b[^>]*>[\s\S]*?<\/article>/gi) || [];
+  const containerRe = /<article\b[^>]*\bticket-container\b[^>]*>[\s\S]*?<\/article>/gi;
+  const containers = raw.match(containerRe) || [];
   const scopes = containers.length > 0 ? containers : [raw];
 
   const targets = { individual: [], sponsor: [], underwriting: [] };
@@ -1184,6 +1175,18 @@ function scrapePublicTicketFormSnapshot(html, publicUrl = '') {
         targets.underwriting.push({ purchaseType: 'underwriting', dataset: ds, questions });
       } else if (/\bdonation-amount\b/i.test(cls)) {
         donations.push({ dataset: ds, questions });
+      }
+    }
+  }
+
+  // Donation inputs frequently live outside <article class="ticket-container"> (e.g. <section class="donation">).
+  if (containers.length > 0) {
+    const outsideContainers = raw.replace(containerRe, '');
+    const outsideQuestions = extractQuestionsFromScope(outsideContainers);
+    for (const tag of outsideContainers.match(/<input\b[^>]*>/gi) || []) {
+      const cls = getAttr(tag, 'class') || '';
+      if (/\bdonation-amount\b/i.test(cls)) {
+        donations.push({ dataset: extractDataset(tag), questions: outsideQuestions });
       }
     }
   }
@@ -1211,11 +1214,15 @@ function scrapeLaunchTicketUrl(html, baseUrl) {
 
 function scrapeCustomPaymentTypeRows(html) {
   const map = new Map();
-  for (const m of String(html || '').matchAll(/<[^>]*\bcustom-payment-type-row\b[^>]*>[\s\S]*?<\/(?:div|tr|li)>/gi)) {
-    const block = m[0];
-    const openTag = block.match(/^<[^>]+>/)?.[0] || '';
+  const raw = String(html || '');
+  const starts = [...raw.matchAll(/<[^>]*\bcustom-payment-type-row\b[^>]*>/gi)];
+  for (let i = 0; i < starts.length; i += 1) {
+    const openTag = starts[i][0];
+    const startIdx = starts[i].index;
+    const endIdx = i + 1 < starts.length ? starts[i + 1].index : raw.length;
+    const block = raw.slice(startIdx, endIdx);
     const ds = extractDataset(openTag);
-    const inputTag = block.match(/<input\b[^>]*name=["']custom-payment-type["'][^>]*>/i)?.[0] || '';
+    const inputTag = block.match(/<input\b[^>]*\bname=["']custom-payment-type["'][^>]*>/i)?.[0] || '';
     const name = (getAttr(inputTag, 'value') || '').trim();
     if (ds.id && name) map.set(name.toLowerCase(), { id: ds.id, name });
   }
@@ -1236,12 +1243,12 @@ function scrapeButlerCheckoutHtml(html) {
       bidId: ds.bidId || 0,
       taxable: ds.taxable || 0,
       taxRate: ds.taxRate || 0,
-      taxAmount: parseFloat(ds.taxAmount || 0),
-      typeId: parseInt(ds.typeId || 0, 10),
+      taxAmount: parseFloat(ds.taxAmount) || 0,
+      typeId: parseInt(ds.typeId, 10) || 0,
       fmv: ds.fmv || 0,
       quantityCount: ds.quantityCount || 0,
       quantityPurchased: ds.quantityPurchased || 0,
-      subTotal: parseFloat(ds.subTotal || 0),
+      subTotal: parseFloat(ds.subTotal) || 0,
     });
   }
   const inputVal = (name) => {
@@ -1288,18 +1295,6 @@ async function postStripeApi(fetchImpl, url, publishableKey, params) {
   return json;
 }
 
-function buildBidderDisplayName(bidder) {
-  const first = String(bidder?.first_name || bidder?.firstName || '').trim();
-  const last = String(bidder?.last_name || bidder?.lastName || '').trim();
-  return [first, last].filter(Boolean).join(' ') || `Bidder ${bidder?.bidder_number || bidder?.id || ''}`.trim();
-}
-
-function randomIntInclusive(min, max) {
-  const low = Math.min(min, max);
-  const high = Math.max(min, max);
-  return Math.floor(Math.random() * (high - low + 1)) + low;
-}
-
 async function ensureManageBiddersLaravelCsrf(adminSession, base, eventSlug, { forceRefresh = false } = {}) {
   if (!forceRefresh && adminSession.laravelCsrf) return adminSession.laravelCsrf;
   if (!forceRefresh && adminSession._manageBiddersCsrfPromise) {
@@ -1312,8 +1307,7 @@ async function ensureManageBiddersLaravelCsrf(adminSession, base, eventSlug, { f
       adminSession.loginAsBidderMode = 'legacy';
       return '';
     }
-    const csrf = scrapeCsrfMeta(resp.body)
-      || (adminSession.jar?.get('XSRF-TOKEN') ? decodeURIComponent(adminSession.jar.get('XSRF-TOKEN')) : '');
+    const csrf = scrapeCsrfMeta(resp.body);
     if (csrf) adminSession.laravelCsrf = csrf;
     return csrf;
   })().finally(() => {
@@ -1332,14 +1326,18 @@ async function requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId
       return { unsupported: true, status: 404 };
     }
     const url = `${base}/app/public/admin/${encodeURIComponent(eventSlug)}/manage-bidders/bidders/${encodeURIComponent(bidderId)}/login-as-bidder`;
-    const postOnce = (token) => adminSession.request('POST', url, {
-      json: {},
-      headers: {
-        'X-Requested-With': 'XMLHttpRequest',
-        Accept: 'application/json',
-        ...(token ? { 'X-CSRF-TOKEN': token } : {}),
-      },
-    });
+    const postOnce = (token) => {
+      const xsrf = safeDecodeUriComponent(adminSession.jar?.get('XSRF-TOKEN'));
+      return adminSession.request('POST', url, {
+        json: {},
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Accept: 'application/json',
+          ...(token ? { 'X-CSRF-TOKEN': token } : {}),
+          ...(!token && xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
+        },
+      });
+    };
     let resp = await postOnce(csrf);
     if (resp.status === 419) {
       adminSession.laravelCsrf = '';
@@ -1376,33 +1374,21 @@ async function requestLoginAsBidderToken(adminSession, base, eventSlug, bidderId
     return { token: String(data.token), url: data.url || null };
   };
 
-  const mode = adminSession.loginAsBidderMode || null;
-  if (mode === 'legacy') {
-    const res = await tryLegacy();
+  const runners = adminSession.loginAsBidderMode === 'legacy'
+    ? [['legacy', tryLegacy], ['Laravel', tryLaravel]]
+    : [['Laravel', tryLaravel], ['legacy', tryLegacy]];
+
+  const statuses = [];
+  for (const [label, run] of runners) {
+    const res = await run();
     if (!res.unsupported) {
       if (res.error) throw res.error;
       return res;
     }
-    adminSession.loginAsBidderMode = null;
-    const fallback = await tryLaravel();
-    if (fallback.error) throw fallback.error;
-    if (fallback.unsupported) {
-      throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: legacy HTTP ${res.status}, Laravel HTTP ${fallback.status}`);
-    }
-    return fallback;
+    if (label === 'legacy') adminSession.loginAsBidderMode = null;
+    statuses.push(`${label} HTTP ${res.status}`);
   }
-
-  const primary = await tryLaravel();
-  if (!primary.unsupported) {
-    if (primary.error) throw primary.error;
-    return primary;
-  }
-  const fallback = await tryLegacy();
-  if (fallback.error) throw fallback.error;
-  if (fallback.unsupported) {
-    throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: Laravel HTTP ${primary.status}, legacy HTTP ${fallback.status}`);
-  }
-  return fallback;
+  throw new Error(`Failed to get login-as-bidder token for bidder ${bidderId}: ${statuses.join(', ')}`);
 }
 
 function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug, allowlist }) {
@@ -1417,12 +1403,12 @@ function createHttpBidderSessionPool({ fetchImpl, adminSession, base, eventSlug,
     });
 
     let csrfToken = scrapeCsrfMeta(loginResp.body);
-    let xsrfToken = bidderRequester.jar.get('XSRF-TOKEN') ? decodeURIComponent(bidderRequester.jar.get('XSRF-TOKEN')) : '';
+    let xsrfToken = safeDecodeUriComponent(bidderRequester.jar.get('XSRF-TOKEN'));
     if (!csrfToken && !xsrfToken) {
       const auctionHtml = await bidderRequester.request('GET', `${base}/app/public/bidapp/${eventSlug}/auction`);
       csrfToken = scrapeCsrfMeta(auctionHtml.body);
       const afterXsrf = bidderRequester.jar.get('XSRF-TOKEN');
-      if (!csrfToken && afterXsrf) xsrfToken = decodeURIComponent(afterXsrf);
+      if (!csrfToken && afterXsrf) xsrfToken = safeDecodeUriComponent(afterXsrf);
     }
 
     return { requester: bidderRequester, csrfToken, xsrfToken };
@@ -1481,48 +1467,14 @@ function isRecaptchaChallenge(status, body) {
   return /v2SiteKey|recaptcha|not a robot/i.test(String(body || ''));
 }
 
-async function httpApplyPostCreateActivity(payload, {
-  fetchImpl = fetch,
-  allowlist,
-  sessionPool,
-  sessionDir,
-  purchaseConcurrency = TICKET_PURCHASE_HTTP_CONCURRENCY,
-  activityConcurrency = POST_CREATE_ACTIVITY_CONCURRENCY,
-} = {}) {
-  const normalized = payload.postCreateActivity || {};
-  if (normalized.enabled === false) {
-    return {
-      ok: true,
-      eventId: String(payload.eventId),
-      eventSlug: payload.eventSlug,
-      postCreateActivity: { applied: [], skipped: [{ section: 'postCreateActivity', reason: 'disabled' }], warnings: [] },
-    };
-  }
+// 1. Ticket purchases over HTTP (API + Direct Stripe, with split CC browser handoff on reCAPTCHA block)
+async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eventSlug, payload, normalized, purchaseConcurrency }) {
+  const localApplied = [];
+  const localSkipped = [];
+  const localWarnings = [];
+  let browserRetryTicketPurchases = null;
 
-  const base = String(payload.baseUrl).replace(/\/$/, '');
-  const eventId = String(payload.eventId);
-  const eventSlug = String(payload.eventSlug);
-
-  return withAdminSession({
-    fetchImpl, baseUrl: base, adminEmail: payload.adminEmail, adminPassword: payload.adminPassword,
-    organizationId: payload.organizationId, allowlist, sessionPool, sessionDir,
-  }, async (entry) => {
-    const session = entry.session;
-    await ensureActiveEvent(entry, eventId);
-
-    const eligibleBidders = (Array.isArray(payload.bidders) ? payload.bidders : []).filter((b) => Number(b?.id) > 0);
-    const auctionItems = filterPostCreateAuctionItems(payload.items, normalized.auctionActivity);
-    const donationItems = filterPostCreateDonationItems(payload.items);
-    const bidderPool = createHttpBidderSessionPool({ fetchImpl, adminSession: session, base, eventSlug, allowlist });
-
-    // 1. Ticket purchases over HTTP (API + Direct Stripe, with split CC browser handoff on reCAPTCHA block)
-    const runTicketPurchases = async () => {
-      const localApplied = [];
-      const localSkipped = [];
-      const localWarnings = [];
-      let browserRetryTicketPurchases = null;
-
-      if (normalized.ticketPurchases?.enabled === false) {
+  if (normalized.ticketPurchases?.enabled === false) {
         localSkipped.push({ section: 'ticketPurchase', reason: 'disabled' });
         return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, browserRetryTicketPurchases };
       }
@@ -1553,7 +1505,7 @@ async function httpApplyPostCreateActivity(payload, {
       if (supportedPlan.length > 0) {
         const formName = resolvedTarget.formName || 'tix';
         const directPublicUrl = `${base}/app/public/bidapp/${eventSlug}/tickets/${encodeURIComponent(formName)}`;
-        const publicFetcher = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist });
+        const publicFetcher = buildSessionRequester({ fetchImpl, baseUrl: base, allowlist, allowSubdomains: true });
         let publicUrl = directPublicUrl;
         let publicResp = await publicFetcher.request('GET', directPublicUrl);
         if (publicResp.status >= 400) {
@@ -1715,7 +1667,7 @@ async function httpApplyPostCreateActivity(payload, {
 
               return {
                 purchaser,
-                guestCount: requestData.guests.length ?? expectedGuests,
+                guestCount: requestData.guests.length,
                 via,
                 donationApplied,
                 warning: donationWarning,
@@ -1798,10 +1750,10 @@ async function httpApplyPostCreateActivity(payload, {
       }
 
       return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, browserRetryTicketPurchases };
-    };
+}
 
-    // 2. Auction bids (sequential per item, concurrent across distinct items)
-    const runAuctionActivity = async () => {
+// 2. Auction bids (sequential per item, concurrent across distinct items)
+async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBidders, auctionItems, bidderPool, activityConcurrency }) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
@@ -1896,10 +1848,10 @@ async function httpApplyPostCreateActivity(payload, {
         localWarnings.push(...br.bucketWarnings);
       }
       return { applied: localApplied, skipped: localSkipped, warnings: localWarnings, biddingBidderIds };
-    };
+}
 
-    // 3. Donation activity (concurrent)
-    const runDonationActivity = async () => {
+// 3. Donation activity (concurrent)
+async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBidders, donationItems, bidderPool, activityConcurrency }) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
@@ -1971,10 +1923,10 @@ async function httpApplyPostCreateActivity(payload, {
         if (dr?.warning) localWarnings.push(dr.warning);
       }
       return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
-    };
+}
 
-    // 4. Butler checkouts (pure HTTP; runs after auctionActivity and prioritizes bidders who actually bid)
-    const runButlerCheckouts = async (biddingBidderIds) => {
+// 4. Butler checkouts (pure HTTP; runs after auctionActivity and prioritizes bidders who actually bid)
+async function runHttpButlerCheckouts({ session, base, normalized, eligibleBidders }, biddingBidderIds) {
       const localApplied = [];
       const localSkipped = [];
       const localWarnings = [];
@@ -2012,11 +1964,10 @@ async function httpApplyPostCreateActivity(payload, {
         return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
       }
 
-      const winnersFirst = [
+      const queue = [
         ...eligibleBidders.filter((b) => biddingBidderIds?.has(String(b.id))),
         ...eligibleBidders.filter((b) => !biddingBidderIds?.has(String(b.id))),
       ];
-      const queue = [...winnersFirst];
       for (const planEntry of plan) {
         let done = false;
         while (queue.length && !done) {
@@ -2083,16 +2034,62 @@ async function httpApplyPostCreateActivity(payload, {
       }
 
       return { applied: localApplied, skipped: localSkipped, warnings: localWarnings };
+}
+
+async function httpApplyPostCreateActivity(payload, {
+  fetchImpl = fetch,
+  allowlist,
+  sessionPool,
+  sessionDir,
+  purchaseConcurrency = TICKET_PURCHASE_HTTP_CONCURRENCY,
+  activityConcurrency = POST_CREATE_ACTIVITY_CONCURRENCY,
+} = {}) {
+  const normalized = payload.postCreateActivity || {};
+  if (normalized.enabled === false) {
+    return {
+      ok: true,
+      eventId: String(payload.eventId),
+      eventSlug: payload.eventSlug,
+      postCreateActivity: { applied: [], skipped: [{ section: 'postCreateActivity', reason: 'disabled' }], warnings: [] },
+    };
+  }
+
+  const base = String(payload.baseUrl).replace(/\/$/, '');
+  const eventId = String(payload.eventId);
+  const eventSlug = String(payload.eventSlug);
+
+  return withAdminSession({
+    fetchImpl, baseUrl: base, adminEmail: payload.adminEmail, adminPassword: payload.adminPassword,
+    organizationId: payload.organizationId, allowlist, sessionPool, sessionDir,
+  }, async (entry) => {
+    const session = entry.session;
+    await ensureActiveEvent(entry, eventId);
+
+    const ctx = {
+      session,
+      fetchImpl,
+      allowlist,
+      base,
+      eventId,
+      eventSlug,
+      payload,
+      normalized,
+      eligibleBidders: (Array.isArray(payload.bidders) ? payload.bidders : []).filter((b) => Number(b?.id) > 0),
+      auctionItems: filterPostCreateAuctionItems(payload.items, normalized.auctionActivity),
+      donationItems: filterPostCreateDonationItems(payload.items),
+      bidderPool: createHttpBidderSessionPool({ fetchImpl, adminSession: session, base, eventSlug, allowlist }),
+      purchaseConcurrency,
+      activityConcurrency,
     };
 
     // Run independent sections concurrently; butlerCheckouts starts as soon as auctionActivity finishes.
     const [ticketOutcome, auctionAndButlerOutcome, donationOutcome] = await Promise.all([
-      runTicketPurchases(),
-      runAuctionActivity().then(async (auctionRes) => {
-        const butlerRes = await runButlerCheckouts(auctionRes.biddingBidderIds);
+      runHttpTicketPurchases(ctx),
+      runHttpAuctionActivity(ctx).then(async (auctionRes) => {
+        const butlerRes = await runHttpButlerCheckouts(ctx, auctionRes.biddingBidderIds);
         return { auctionRes, butlerRes };
       }),
-      runDonationActivity(),
+      runHttpDonationActivity(ctx),
     ]);
 
     const applied = [
@@ -2137,30 +2134,19 @@ async function httpApplyPostCreateActivity(payload, {
 module.exports = {
   createJar,
   createSessionPool,
-  defaultSessionPool,
-  mapWithConcurrency,
   assertAllowed,
   scrapeLoginForm,
-  scrapeOrgForm,
   scrapeFormValues,
   scrapePublicTicketFormSnapshot,
-  scrapeLaunchTicketUrl,
   scrapeCustomPaymentTypeRows,
   scrapeButlerCheckoutHtml,
   adminLogin,
   httpCreateEvent,
+  httpApplyEventSetup,
   httpApplyAuctionSettings,
   httpApplyTicketPages,
   httpApplyPostItemConfig,
   httpApplyPostCreateActivity,
-  isRecaptchaChallenge,
   requestLoginAsBidderToken,
   stripePublishableKeyCache,
-  scrapeCsrfMeta,
-  scrapeTicketFormId,
-  toDateOnly,
-  digitsOnly,
-  parseEventResult,
-  QUANTITY_TIER_CONCURRENCY,
-  TICKET_RECORD_CONCURRENCY,
 };

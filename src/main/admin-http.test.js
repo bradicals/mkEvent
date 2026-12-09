@@ -1,7 +1,28 @@
 // src/main/admin-http.test.js
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert');
-const { createJar, scrapeLoginForm, scrapeOrgForm, adminLogin, assertAllowed, requestLoginAsBidderToken, httpApplyAuctionSettings } = require('./admin-http.cjs');
+const {
+  createJar,
+  createSessionPool,
+  scrapeLoginForm,
+  scrapeFormValues,
+  scrapePublicTicketFormSnapshot,
+  scrapeCustomPaymentTypeRows,
+  scrapeButlerCheckoutHtml,
+  adminLogin,
+  assertAllowed,
+  requestLoginAsBidderToken,
+  httpCreateEvent,
+  httpApplyEventSetup,
+  httpApplyAuctionSettings,
+  httpApplyTicketPages,
+  httpApplyPostItemConfig,
+  httpApplyPostCreateActivity,
+  stripePublishableKeyCache,
+} = require('./admin-http.cjs');
 
 // Minimal fake Response
 function res({ status = 200, location, setCookie = [], body = '' } = {}) {
@@ -72,8 +93,6 @@ test('adminLogin throws when login bounces back to login page', async () => {
   );
 });
 
-const { httpCreateEvent } = require('./admin-http.cjs');
-
 function loginScript(extra) {
   return async (url, opts = {}) => {
     if (url.endsWith('/admin/login.php')) return res({ setCookie: ['PHPSESSID=s; Path=/'],
@@ -117,8 +136,6 @@ test('assertAllowed blocks disallowed host and fails closed on empty/missing all
   assert.throws(() => assertAllowed('https://anything.example/x', undefined), /allowlist/i);
   assert.throws(() => assertAllowed('http://cbotriage.bid/x', new Set(['cbotriage.bid'])), /HTTPS/i);
 });
-
-const { httpApplyPostItemConfig } = require('./admin-http.cjs');
 
 test('httpApplyPostItemConfig sets event, reads csrf, posts a quantity tier', async () => {
   const posted = [];
@@ -170,11 +187,6 @@ test('httpApplyPostItemConfig aborts when no CSRF token is found (so browser fal
     /CSRF token/i,
   );
 });
-
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { createSessionPool } = require('./admin-http.cjs');
 
 test('createSessionPool reuses session across create and post-item calls and skips redundant event switch', async () => {
   let loginHits = 0;
@@ -292,13 +304,16 @@ test('createSessionPool resumes valid cookies from Playwright storageState witho
 test('httpApplyPostItemConfig posts quantity tiers concurrently up to tierConcurrency and preserves order', async () => {
   let inFlight = 0;
   let maxInFlight = 0;
-  const fetchImpl = loginScript(async (url, opts = {}) => {
+  let releaseBarrier;
+  const firstBatchBarrier = new Promise((resolve) => { releaseBarrier = resolve; });
+  const fetchImpl = loginScript(async (url) => {
     if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
     if (url.endsWith('/butler/event-utilities.php')) return res({ status: 200, body: '<meta name="csrf-token" content="CT">' });
     if (url.endsWith('/ajax/admin/manage-items.php')) {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
-      await new Promise((r) => setTimeout(r, 15));
+      if (maxInFlight === 3) releaseBarrier();
+      await firstBatchBarrier;
       inFlight -= 1;
       return res({ status: 200, body: JSON.stringify({ success: true }) });
     }
@@ -323,8 +338,6 @@ test('httpApplyPostItemConfig posts quantity tiers concurrently up to tierConcur
     ['100:1', '100:5', '101:1', '101:5', '102:1', '102:5', '103:1', '103:5'],
   );
 });
-
-const { scrapeFormValues } = require('./admin-http.cjs');
 
 test('scrapeFormValues extracts inputs, selected options, textareas, and skips disabled fields', () => {
   const html = `<form id="auction-settings-form">
@@ -486,14 +499,6 @@ test('httpCreateEvent creates ticket pages, settings, records, custom questions,
   assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/custom-questions.php') && String(c.body).includes('answer=Veg')));
   assert.ok(calls.some((c) => c.url.endsWith('/ajax/admin/modify-tickets.php') && String(c.body).includes('selectable_id=901')));
 });
-
-const {
-  scrapePublicTicketFormSnapshot,
-  scrapeCustomPaymentTypeRows,
-  scrapeButlerCheckoutHtml,
-  httpApplyPostCreateActivity,
-  stripePublishableKeyCache,
-} = require('./admin-http.cjs');
 
 test('scrapePublicTicketFormSnapshot parses server-rendered ticket, question, and donation markup', () => {
   const html = `
@@ -970,6 +975,9 @@ test('httpApplyPostCreateActivity runs tickets, bids, and donations concurrently
   assert.equal(out.postCreateActivity.warnings.length, 0);
   assert.ok(maxInFlight >= 2, `expected concurrent cross-section requests, got maxInFlight=${maxInFlight}`);
   assert.equal(checkedButlerBidders.length, 1);
+  const winningBid = out.postCreateActivity.applied.find((a) => a.section === 'auctionActivity');
+  const expectedBidderId = winningBid?.bidder === 'A One' ? 101 : 102;
+  assert.equal(checkedButlerBidders[0], expectedBidderId, 'butler checkout must probe the bidder who actually placed a bid first');
 });
 
 test('scrapeFormValues detects bare selected and disabled attributes right before closing >', () => {
@@ -1040,4 +1048,243 @@ test('httpApplyAuctionSettings preserves org-pay_method_id when select omits pro
 
   assert.equal(savedForm?.pay_method_id, '40');
   assert.equal(savedForm?.max_bidding, '1');
+});
+
+test('scrapePublicTicketFormSnapshot finds .donation-amount outside <article class="ticket-container">', () => {
+  const html = `
+    <form id="stripe-payment-form" data-organization-id="10" data-event-id="20">
+      <article class="ticket-container">
+        <input class="counter" data-type="individual" data-id="1" data-price="50" />
+      </article>
+      <section class="donation">
+        <input class="donation-amount" data-id="99" data-name="Donate Now" />
+      </section>
+    </form>
+  `;
+  const snap = scrapePublicTicketFormSnapshot(html, 'https://cbodev2.com/app/public/bidapp/ev/tickets/tix');
+  assert.equal(snap.targets.individual.length, 1);
+  assert.equal(snap.hasDonationSection, true);
+  assert.equal(snap.donations.length, 1);
+  assert.equal(snap.donations[0].dataset.id, '99');
+});
+
+test('scrapeCustomPaymentTypeRows handles nested wrapper divs inside rows', () => {
+  const html = `
+    <div class="row custom-payment-type-row" data-id="71">
+      <div class="col-md-6"><div class="input-group"><input name="custom-payment-type" value="Venmo" /></div></div>
+    </div>
+    <div class="row custom-payment-type-row" data-id="72">
+      <div class="col-md-6"><input name="custom-payment-type" value="Zelle" /></div>
+    </div>
+  `;
+  const map = scrapeCustomPaymentTypeRows(html);
+  assert.deepEqual(map.get('venmo'), { id: '71', name: 'Venmo' });
+  assert.deepEqual(map.get('zelle'), { id: '72', name: 'Zelle' });
+});
+
+test('httpApplyTicketPages records warning on failed ticket creation and preserves form name on failed rename', async () => {
+  const fetchImpl = loginScript(async (url) => {
+    if (url.endsWith('/admin/data/post_manage_tickets.php')) {
+      return res({ status: 302, location: '/admin/ticket_form.php?form_name=tix' });
+    }
+    if (url.includes('/admin/ticket_form.php?form_name=tix')) {
+      return res({
+        status: 200,
+        body: '<form id="ticket-form"><input name="form_name" value="tix"><input name="form_title" value="Old"></form><input id="ticket-form-id" value="55">',
+      });
+    }
+    if (url.endsWith('/ajax/post_ticket_form.php')) {
+      return res({ status: 500, body: JSON.stringify({ resultCode: '002', reason: 'Rename rejected' }) });
+    }
+    if (url.endsWith('/ajax/v3/post_ticket_form.php')) {
+      return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    }
+    if (url.endsWith('/ajax/post_individual_ticket.php')) {
+      return res({ status: 500, body: JSON.stringify({ resultCode: '002', reason: 'DB error' }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbodev2.com', organizationId: '1',
+    adminEmail: 'a', adminPassword: 'p', allowlist: new Set(['cbodev2.com']),
+  });
+  const out = await httpApplyTicketPages(
+    { session, activeEventId: '99' },
+    '99',
+    'qaev',
+    {
+      enabled: true,
+      pages: [{
+        formName: 'gala',
+        displayName: 'Gala',
+        settings: { creditCard: true },
+        individualTickets: [{ name: 'Broken Ticket', price: 100 }],
+      }],
+    },
+  );
+  assert.equal(out.primaryFormName, 'tix', 'failed rename must keep original form name');
+  assert.ok(out.warnings.some((w) => w.message.includes('Rename rejected')));
+  assert.ok(out.warnings.some((w) => w.section === 'ticketPageRecord' && w.name === 'Broken Ticket' && w.message.includes('DB error')));
+  assert.equal(out.applied.some((a) => a.section === 'ticketPageRecord' && a.name === 'Broken Ticket'), false);
+});
+
+test('resumed 2FA session retains organizationId and laravelCsrf for customPaymentTypes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkevent-resume-csrf-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'admin-session-cboca.io.json'), JSON.stringify({
+      cookies: [{ name: 'PHPSESSID', value: 'resumed-sid', domain: 'cboca.io', expires: -1 }],
+    }));
+
+    let seenCsrfHeader = '';
+    const fetchImpl = async (url, opts = {}) => {
+      if (url.endsWith('/admin/welcome.php')) {
+        return res({ status: 200, body: '<html><meta name="csrf-token" content="meta-tok-123"></html>' });
+      }
+      if (url.endsWith('/ajax/admin/organization/events.php')) {
+        return res({ status: 200, body: JSON.stringify({ success: true, id: '444' }) });
+      }
+      if (url.includes('/admin/welcome.php?event_id=444')) {
+        return res({ status: 200, body: '<html>switched</html>' });
+      }
+      if (url.includes('/admin/auction_settings.php')) {
+        return res({ status: 200, body: '<form id="auction-settings-form"></form>' });
+      }
+      if (url.endsWith('/app/public/admin/ca-ev/custom-payment-types')) {
+        seenCsrfHeader = opts.headers?.['X-CSRF-TOKEN'] || '';
+        return res({ status: 200, body: JSON.stringify({ success: true, custom_payment_type: { id: 88 } }) });
+      }
+      return res({ status: 404 });
+    };
+
+    const sessionPool = createSessionPool({ sessionDir: tmpDir });
+    await httpCreateEvent({
+      baseUrl: 'https://cboca.io', organizationId: '99', adminEmail: 'a', adminPassword: 'p',
+      event: { slug: 'ca-ev', name: 'CA', startDate: '2030-01-01', endDate: '2030-01-02' },
+      auctionSettings: { enabled: true, useExistingMerchantAccount: false, customPaymentTypes: ['Interac'] },
+    }, { fetchImpl, allowlist: new Set(['cboca.io']), sessionPool });
+
+    assert.equal(seenCsrfHeader, 'meta-tok-123');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('assertAllowed allows subdomains only when allowSubdomains is true', () => {
+  const allowlist = new Set(['cbotriage.bid']);
+  assert.throws(() => assertAllowed('https://qaev.cbotriage.bid/tix', allowlist), /not an allowed/);
+  assert.doesNotThrow(() => assertAllowed('https://qaev.cbotriage.bid/tix', allowlist, { allowSubdomains: true }));
+  assert.throws(() => assertAllowed('https://evilcbotriage.bid/tix', allowlist, { allowSubdomains: true }), /not an allowed/);
+});
+
+test('httpApplyEventSetup applies auction settings over HTTP using saved 2FA session cookies', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkevent-setup-2fa-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'admin-session-cboca.io.json'), JSON.stringify({
+      cookies: [{ name: 'PHPSESSID', value: 'fresh-2fa-sid', domain: 'cboca.io', expires: -1 }],
+    }));
+
+    let loginPosted = false;
+    let savedMaxBidding = '';
+    const fetchImpl = async (url, opts = {}) => {
+      if (url.endsWith('/admin/index.php')) loginPosted = true;
+      if (url.endsWith('/admin/welcome.php')) return res({ status: 200, body: '<html>welcome</html>' });
+      if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+      if (url.includes('/admin/auction_settings.php')) {
+        return res({
+          status: 200,
+          body: '<form id="auction-settings-form"><select name="max_bidding"><option value="0" selected>No</option><option value="1">Yes</option></select></form>',
+        });
+      }
+      if (url.endsWith('/ajax/v3/post_user_config.php')) {
+        savedMaxBidding = new URLSearchParams(opts.body).get('max_bidding') || '';
+        return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+      }
+      return res({ status: 404 });
+    };
+
+    const sessionPool = createSessionPool({ sessionDir: tmpDir });
+    const out = await httpApplyEventSetup({
+      baseUrl: 'https://cboca.io', organizationId: '99', adminEmail: 'a', adminPassword: 'p',
+      eventId: '777', eventSlug: 'ca-setup',
+      auctionSettings: { enabled: true, useExistingMerchantAccount: false, maxBidding: true },
+      ticketPages: { enabled: false },
+    }, { fetchImpl, allowlist: new Set(['cboca.io']), sessionPool });
+
+    assert.equal(loginPosted, false);
+    assert.equal(savedMaxBidding, '1');
+    assert.equal(out.auctionSettings.applied.length, 1);
+    assert.equal(out.ticketPages, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('adminLogin tags error with requires2FA when ClickBid prompts for a 2FA token', async () => {
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/admin/login.php')) {
+      return res({
+        status: 200,
+        setCookie: ['PHPSESSID=s2fa; Path=/'],
+        body: '<form action="index.php"><input type="hidden" name="csrf" value="TOK"><input name="username"><input type="password" name="password"></form>',
+      });
+    }
+    if (url.endsWith('/admin/index.php')) {
+      return res({ status: 200, body: '<div>Please enter token sent to your phone</div>' });
+    }
+    return res({ status: 404 });
+  };
+  await assert.rejects(
+    () => adminLogin({
+      fetchImpl, baseUrl: 'https://cbodev.bid', organizationId: '2745',
+      adminEmail: 'a', adminPassword: 'p', allowlist: new Set(['cbodev.bid']),
+    }),
+    (err) => err && err.requires2FA === true && /2FA/i.test(err.message),
+  );
+});
+
+test('adminLogin preserves saved trusted-device cookies on re-login so expired PHPSESSID does not re-trigger 2FA', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkevent-trusted-device-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'admin-session-cbodev.bid.json'), JSON.stringify({
+      cookies: [
+        { name: 'trusted-device-80', value: 'trusted-tok', domain: 'cbodev.bid', path: '/admin', expires: Math.floor(Date.now() / 1000) + 86400 },
+        { name: 'PHPSESSID', value: 'stale-sid', domain: 'cbodev.bid', path: '/', expires: -1 },
+      ],
+    }));
+
+    let loginPostCookie = '';
+    const fetchImpl = async (url, opts = {}) => {
+      if (url.endsWith('/admin/welcome.php')) {
+        // Stale PHPSESSID bounces to login; fresh-sid succeeds.
+        return String(opts.headers?.Cookie || '').includes('fresh-sid')
+          ? res({ status: 200, body: '<html>welcome</html>' })
+          : res({ status: 302, location: '/admin/login.php' });
+      }
+      if (url.endsWith('/admin/login.php')) {
+        return res({
+          status: 200,
+          setCookie: ['PHPSESSID=fresh-sid; Path=/'],
+          body: '<form action="index.php"><input type="hidden" name="csrf" value="TOK"><input name="username"><input type="password" name="password"></form>',
+        });
+      }
+      if (url.endsWith('/admin/index.php')) {
+        loginPostCookie = opts.headers?.Cookie || '';
+        return res({ status: 302, location: '/admin/welcome.php' });
+      }
+      return res({ status: 404 });
+    };
+
+    const pool = createSessionPool({ sessionDir: tmpDir });
+    const entry = await pool.acquire({
+      fetchImpl, baseUrl: 'https://cbodev.bid', organizationId: '2745',
+      adminEmail: 'a', adminPassword: 'p', allowlist: new Set(['cbodev.bid']),
+    });
+    assert.ok(entry.session);
+    assert.match(loginPostCookie, /trusted-device-80=trusted-tok/);
+    assert.match(loginPostCookie, /PHPSESSID=fresh-sid/);
+    assert.doesNotMatch(loginPostCookie, /stale-sid/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

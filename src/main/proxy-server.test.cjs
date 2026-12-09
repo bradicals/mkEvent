@@ -369,3 +369,46 @@ test('POST /fallback/post-create-activity-http dispatches to runHttpAdmin and va
     assert.strictEqual(badRes.status, 400);
   });
 });
+
+test('POST /fallback/create-event-http carries requires2FA through the error envelope', async () => {
+  const stub = async () => {
+    const err = new Error('Admin login requires 2FA verification.');
+    err.requires2FA = true;
+    throw err;
+  };
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const res = await fetch(`${proxyBase}/fallback/create-event-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2745',
+        adminEmail: 'a', adminPassword: 'p', event: { slug: 'dev2fa' },
+      }),
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 502);
+    assert.strictEqual(json.requires2FA, true);
+  });
+});
+
+test('POST /fallback/capture-session dispatches to runBrowserFallback without requiring event payload', async () => {
+  let captured = null;
+  const stub = async (payload) => {
+    captured = payload;
+    return { ok: true, sessionSaved: true };
+  };
+  await withProxy({ runBrowserFallback: stub }, async (proxyBase) => {
+    const res = await fetch(`${proxyBase}/fallback/capture-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2745', browser: 'chromium',
+        adminEmail: 'a', adminPassword: 'p', headed: true,
+      }),
+    });
+    const json = await res.json();
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(json.sessionSaved, true);
+    assert.strictEqual(captured.action, 'capture-session');
+  });
+});
