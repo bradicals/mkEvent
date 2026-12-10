@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import EVENT_MODEL from '../shared/event-model.js';
+import BLUEPRINT_HYDRATOR from '../shared/blueprint-hydrator.js';
 import clickbidMarkUrl from '../../assets/clickbid-mark.png';
 import {
   AuctionSettingsBody,
@@ -438,6 +439,156 @@ function PresetNameModal({ initialName, onSave, onCancel }) {
   );
 }
 
+function BlueprintModal({ blueprint, sourceEvent, onClose, onCloneIntoCreator, onExportJson }) {
+  const [cloneName, setCloneName] = useState(() => EVENT_MODEL.randomEventName());
+  const [cloneSlug, setCloneSlug] = useState(() => '');
+  const [slugTouched, setSlugTouched] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const effectiveSlug = slugTouched
+    ? EVENT_MODEL.slugifyForClickBid(cloneSlug)
+    : EVENT_MODEL.slugifyForClickBid(cloneName);
+
+  const rollRandomName = () => {
+    const next = EVENT_MODEL.randomEventName();
+    setCloneName(next);
+    setSlugTouched(false);
+    setCloneSlug('');
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event) => { if (event.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const jsonText = useMemo(() => JSON.stringify(blueprint, null, 2), [blueprint]);
+  const copyJson = async () => {
+    try {
+      await navigator.clipboard.writeText(jsonText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch (_) { /* ignore */ }
+  };
+
+  const captured = blueprint?.coverage?.captured || [];
+  const notCaptured = blueprint?.coverage?.notCaptured || [];
+  const bidderCount = blueprint?.bidders?.summary?.totalCount || 0;
+  const cohortCount = blueprint?.bidders?.cohorts?.length || 0;
+  const itemCount = blueprint?.items?.summary?.totalCount || 0;
+  const shapeCount = blueprint?.items?.shapes?.length || 0;
+  const ticketPageCount = blueprint?.ticketPages?.length || 0;
+  const tableCount = blueprint?.tableSeating?.tableCount || 0;
+
+  return (
+    <div className="preset-modal-overlay" onMouseDown={onClose}>
+      <div className="preset-modal blueprint-modal" role="dialog" aria-label="Zero-PII Event Blueprint" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="preset-modal-head">
+          <h2>
+            <i className="fa-solid fa-shield-halved" style={{ color: 'var(--ok-fg)' }} /> Zero-PII Event Blueprint
+          </h2>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close">
+            <i className="fa-solid fa-xmark" />
+          </button>
+        </div>
+        <div className="preset-modal-body blueprint-modal-body">
+          <div className="blueprint-banner">
+            <i className="fa-solid fa-circle-check" />
+            <div>
+              <strong>Zero-PII Verified</strong> — Captured shape only from <code>{blueprint?.source?.environment}</code>
+              {sourceEvent?.id ? ` (#${sourceEvent.id})` : ''}. No real names, emails, phones, addresses, item copy, or card data were copied.
+            </div>
+          </div>
+
+          <div className="blueprint-stats">
+            <div className="blueprint-stat">
+              <label>Bidders</label>
+              <strong>{bidderCount}</strong>
+              <small>{cohortCount} state cohort{cohortCount === 1 ? '' : 's'}</small>
+            </div>
+            <div className="blueprint-stat">
+              <label>Items</label>
+              <strong>{itemCount}</strong>
+              <small>{shapeCount} structural shape{shapeCount === 1 ? '' : 's'}</small>
+            </div>
+            <div className="blueprint-stat">
+              <label>Ticket pages</label>
+              <strong>{ticketPageCount}</strong>
+              <small>{blueprint?.auctionSettings ? 'Auction settings captured' : 'Settings need admin creds'}</small>
+            </div>
+            <div className="blueprint-stat">
+              <label>Tables / Activity</label>
+              <strong>{tableCount} tbl · {blueprint?.activityShape?.auctionActivity?.totalBids || 0} bids</strong>
+              <small>{blueprint?.activityShape?.ticketPurchases?.total || 0} reg · {blueprint?.activityShape?.donationActivity?.totalDonations || 0} don</small>
+            </div>
+          </div>
+
+          <div className="blueprint-coverage">
+            <div>
+              <span className="blueprint-cov-label">Captured:</span>
+              {captured.map((k) => <span key={k} className="patch-pill is-on">{k}</span>)}
+            </div>
+            {notCaptured.length > 0 && (
+              <div>
+                <span className="blueprint-cov-label">Not captured:</span>
+                {notCaptured.map((k) => <span key={k} className="patch-pill">{k}</span>)}
+              </div>
+            )}
+          </div>
+
+          <div className="form-grid" style={{ gap: 10 }}>
+            <div className="field">
+              <label>New event name <span className="req">*</span></label>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  type="text"
+                  value={cloneName}
+                  onChange={(e) => setCloneName(e.target.value)}
+                  placeholder="Enter new event name"
+                />
+                <button type="button" className="btn btn-outline btn-sm" onClick={rollRandomName} title="Roll random event name">
+                  <i className="fa-solid fa-dice" />
+                </button>
+              </div>
+            </div>
+            <div className="field">
+              <label>New keyword (slug) <span className="req">*</span></label>
+              <input
+                type="text"
+                value={slugTouched ? cloneSlug : effectiveSlug}
+                onChange={(e) => { setSlugTouched(true); setCloneSlug(e.target.value); }}
+                placeholder="neweventkeyword"
+              />
+            </div>
+          </div>
+
+          <details className="blueprint-json-details">
+            <summary>Inspect sanitized EventBlueprint JSON ({jsonText.length.toLocaleString()} chars)</summary>
+            <pre className="blueprint-json-pre">{jsonText}</pre>
+          </details>
+        </div>
+        <div className="preset-modal-foot">
+          <button type="button" className="btn btn-outline" onClick={copyJson}>
+            <i className={`fa-solid ${copied ? 'fa-check' : 'fa-copy'}`} /> {copied ? 'Copied JSON' : 'Copy JSON'}
+          </button>
+          <button type="button" className="btn btn-outline" onClick={onExportJson}>
+            <i className="fa-solid fa-file-export" /> Export JSON
+          </button>
+          <div className="grow" />
+          <button
+            type="button"
+            className="btn btn-lime"
+            disabled={!cloneName.trim() || !effectiveSlug}
+            onClick={() => onCloneIntoCreator({ name: cloneName.trim(), slug: effectiveSlug })}
+          >
+            <i className="fa-solid fa-clone" /> Clone into Creator
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function StepRail({ cfg, mode, targetEvent, patchSections, slugCheck, step, onJump }) {
   const isPatch = mode === 'patch';
   const ready = isPatch
@@ -536,16 +687,18 @@ function OrgEventPicker({
   cfg,
   orgName,
   orgEvents,
+  showArchived,
+  onToggleShowArchived,
   targetEvent,
   onRefresh,
   onSelectEvent,
+  onSnapshotEvent,
   onArchiveEvent,
   onDeleteEvent,
   eventActionState,
   loadingDetail,
 }) {
   const [query, setQuery] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
   const canLoad = Boolean(cfg.api.organizationId && cfg.api.orgToken);
   const busyAction = Boolean(eventActionState?.busy);
 
@@ -565,6 +718,8 @@ function OrgEventPicker({
   const orgHeading = orgName
     ? `${orgName} (#${cfg.api.organizationId || '—'})`
     : `org ${cfg.api.organizationId || '—'}`;
+  const activeCount = (orgEvents.items || []).filter((e) => !e.isArchived).length;
+  const archivedCount = (orgEvents.items || []).filter((e) => e.isArchived).length;
 
   return (
     <div className="event-picker">
@@ -572,10 +727,15 @@ function OrgEventPicker({
         <div className="event-picker-title">
           <i className="fa-solid fa-magnifying-glass" />
           Target Event ({cfg.api.env} · {orgHeading})
+          {!orgEvents.loading && orgEvents.loadedKey && (
+            <span className="patch-pill">
+              {activeCount} active{showArchived ? ` · ${archivedCount} archived` : ''}
+            </span>
+          )}
         </div>
         <div className="event-picker-controls">
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
-            <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+            <input type="checkbox" checked={showArchived} onChange={(e) => onToggleShowArchived?.(e.target.checked)} />
             Show archived
           </label>
           <button type="button" className="btn btn-outline btn-sm" disabled={!canLoad || orgEvents.loading} onClick={onRefresh}>
@@ -602,6 +762,15 @@ function OrgEventPicker({
                 <i className="fa-solid fa-globe" /> Public
               </a>
             )}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busyAction}
+              onClick={() => onSnapshotEvent?.(targetEvent)}
+              title="Read-only Zero-PII snapshot of this event's settings and data shape"
+            >
+              <i className={`fa-solid ${eventActionState?.busy === 'snapshot' ? 'fa-spinner fa-spin' : 'fa-camera'}`} /> Snapshot (Zero-PII)
+            </button>
             {!targetEvent.isArchived && (
               <button
                 type="button"
@@ -697,9 +866,12 @@ function ConnectStep({
   testState,
   testError,
   orgEvents,
+  showArchivedEvents,
+  onToggleShowArchivedEvents,
   targetEvent,
   onRefreshOrgEvents,
   onSelectTargetEvent,
+  onSnapshotTargetEvent,
   onArchiveTargetEvent,
   onDeleteTargetEvent,
   eventActionState,
@@ -710,20 +882,7 @@ function ConnectStep({
   const activePreset = WIZARD.QUICK_START.find((p) => p.id === activeQuickStart);
   return (
     <>
-      {mode === 'patch' ? (
-        <OrgEventPicker
-          cfg={cfg}
-          orgName={orgName}
-          orgEvents={orgEvents}
-          targetEvent={targetEvent}
-          onRefresh={onRefreshOrgEvents}
-          onSelectEvent={onSelectTargetEvent}
-          onArchiveEvent={onArchiveTargetEvent}
-          onDeleteEvent={onDeleteTargetEvent}
-          eventActionState={eventActionState}
-          loadingDetail={loadingEventDetail}
-        />
-      ) : (
+      {mode !== 'patch' && (
         <div className="quick-start">
           <div className="quick-start-eyebrow">Quick start — prefill a recipe</div>
           <div className="quick-start-chips">
@@ -751,6 +910,23 @@ function ConnectStep({
         orgName={orgName}
         onOpenSettings={onOpenSettings}
       />
+      {mode === 'patch' && (
+        <OrgEventPicker
+          cfg={cfg}
+          orgName={orgName}
+          orgEvents={orgEvents}
+          showArchived={showArchivedEvents}
+          onToggleShowArchived={onToggleShowArchivedEvents}
+          targetEvent={targetEvent}
+          onRefresh={onRefreshOrgEvents}
+          onSelectEvent={onSelectTargetEvent}
+          onSnapshotEvent={onSnapshotTargetEvent}
+          onArchiveEvent={onArchiveTargetEvent}
+          onDeleteEvent={onDeleteTargetEvent}
+          eventActionState={eventActionState}
+          loadingDetail={loadingEventDetail}
+        />
+      )}
       <div className="test-panel">
         <span className={`test-dot ${testState}`} />
         <div className="test-text">
@@ -1033,8 +1209,10 @@ function App() {
   const [mode, setMode] = useState('create');
   const [targetEvent, setTargetEvent] = useState(null);
   const [orgEvents, setOrgEvents] = useState({ loading: false, error: '', items: [], loadedKey: '' });
+  const [showArchivedEvents, setShowArchivedEvents] = useState(false);
   const [detectedOrgName, setDetectedOrgName] = useState('');
   const [eventActionState, setEventActionState] = useState({ busy: '', kind: '', message: '' });
+  const [snapshotModal, setSnapshotModal] = useState(null);
   const [loadingEventDetail, setLoadingEventDetail] = useState(false);
   const [patchSections, setPatchSections] = useState(() => ({ ...WIZARD.DEFAULT_PATCH_SECTIONS }));
   const [savedPresets, setSavedPresets] = useState(loadPresetLibrary);
@@ -1113,17 +1291,19 @@ function App() {
     || '',
   ).trim();
 
-  const orgEventsKey = `${cfg.api.env}|${cfg.api.organizationId}|${cfg.api.baseUrl}`;
-  const loadOrgEvents = async () => {
+  const orgEventsKey = `${cfg.api.env}|${cfg.api.organizationId}|${cfg.api.baseUrl}|${showArchivedEvents ? 'all' : 'active'}`;
+  const loadOrgEvents = async (includeArchivedOverride) => {
     if (!cfg.api.organizationId || !cfg.api.orgToken) return;
+    const includeArchived = typeof includeArchivedOverride === 'boolean' ? includeArchivedOverride : showArchivedEvents;
+    const key = `${cfg.api.env}|${cfg.api.organizationId}|${cfg.api.baseUrl}|${includeArchived ? 'all' : 'active'}`;
     setOrgEvents((cur) => ({ ...cur, loading: true, error: '' }));
     try {
-      const { events } = await EVENT_MODEL.listOrganizationEvents(cfg.api, { perPage: 100 });
+      const { events } = await EVENT_MODEL.listOrganizationEvents(cfg.api, { perPage: 500, includeArchived });
       const foundOrgName = events.find((evt) => evt.organizationName)?.organizationName || '';
       if (foundOrgName) setDetectedOrgName(foundOrgName);
-      setOrgEvents({ loading: false, error: '', items: events, loadedKey: orgEventsKey });
+      setOrgEvents({ loading: false, error: '', items: events, loadedKey: key });
     } catch (err) {
-      setOrgEvents((cur) => ({ ...cur, loading: false, error: err?.message || 'Could not load organization events.', loadedKey: orgEventsKey }));
+      setOrgEvents((cur) => ({ ...cur, loading: false, error: err?.message || 'Could not load organization events.', loadedKey: key }));
     }
   };
 
@@ -1134,6 +1314,77 @@ function App() {
     const timer = window.setTimeout(() => { loadOrgEvents(); }, 400);
     return () => window.clearTimeout(timer);
   }, [mode, orgEventsKey, cfg.api.orgToken]);
+
+  const handleSnapshotTargetEvent = async (evt) => {
+    if (!evt?.id) return;
+    if (!cfg.api.organizationId || !cfg.api.orgToken) {
+      setEventActionState({ busy: '', kind: 'error', message: 'Organization ID and org token are required to snapshot an event.' });
+      return;
+    }
+    const payload = {
+      env: cfg.api.env,
+      baseUrl: cfg.api.baseUrl,
+      apiBaseUrl: cfg.api.apiBaseUrl || EVENT_MODEL.apiBaseUrlFrom(cfg.api.baseUrl),
+      organizationId: cfg.api.organizationId,
+      orgToken: cfg.api.orgToken,
+      eventId: evt.id,
+      eventSlug: evt.slug,
+      ...(cfg.api.adminEmail && cfg.api.adminPassword
+        ? { adminEmail: cfg.api.adminEmail, adminPassword: cfg.api.adminPassword }
+        : {}),
+    };
+    setEventActionState({ busy: 'snapshot', kind: 'info', message: `Snapshotting shape of #${evt.id} (${evt.slug}) — read-only, zero PII…` });
+    try {
+      let res;
+      try {
+        res = await EVENT_MODEL.httpSnapshotEvent(cfg.api.proxyUrl, payload);
+      } catch (err) {
+        if (!err?.requires2FA || !cfg.api.adminEmail || !cfg.api.adminPassword) throw err;
+        setEventActionState({ busy: 'snapshot', kind: 'info', message: `Admin login requires 2FA — opening ${cfg.api.browser} to verify…` });
+        await EVENT_MODEL.browserFallbackCaptureSession(cfg.api.proxyUrl, {
+          baseUrl: cfg.api.baseUrl,
+          organizationId: cfg.api.organizationId,
+          browser: cfg.api.browser,
+          adminEmail: cfg.api.adminEmail,
+          adminPassword: cfg.api.adminPassword,
+          headed: true,
+        });
+        res = await EVENT_MODEL.httpSnapshotEvent(cfg.api.proxyUrl, payload);
+      }
+      setEventActionState({ busy: '', kind: 'ok', message: `Zero-PII blueprint captured (${res.blueprint?.coverage?.captured?.length || 0} sections).` });
+      setSnapshotModal({ blueprint: res.blueprint, sourceEvent: evt });
+    } catch (err) {
+      setEventActionState({ busy: '', kind: 'error', message: err?.message || 'Could not snapshot event.' });
+    }
+  };
+
+  const handleCloneBlueprintIntoCreator = ({ name = '', slug = '' } = {}) => {
+    if (!snapshotModal?.blueprint) return;
+    const hydrated = BLUEPRINT_HYDRATOR.hydrateBlueprintToConfig(cfg, snapshotModal.blueprint, {
+      name,
+      slug,
+      model: EVENT_MODEL,
+    });
+    setCfg(hydrated.config);
+    setSlugCheck({ state: 'idle', slug: '', message: '' });
+    setSnapshotModal(null);
+    setMode('create');
+    setStep(WIZARD.STEPS.findIndex((s) => s.id === 'review'));
+  };
+
+  const handleExportBlueprintJson = () => {
+    if (!snapshotModal?.blueprint) return;
+    const bp = snapshotModal.blueprint;
+    const blob = new Blob([JSON.stringify(bp, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${bp.source?.environment || 'event'}-${snapshotModal.sourceEvent?.id || 'snapshot'}.blueprint.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
   const runOrgEventAction = async (kind, evt) => {
     if (!evt?.id) return;
@@ -1236,7 +1487,7 @@ function App() {
   }, [showSettings, showHistory, runRequest]);
 
   // Lock background scroll while a drawer or modal is open.
-  const overlayOpen = showSettings || showHistory || Boolean(runRequest) || presetNameDraft !== null;
+  const overlayOpen = showSettings || showHistory || Boolean(runRequest) || Boolean(snapshotModal) || presetNameDraft !== null;
   useEffect(() => {
     if (!overlayOpen) return undefined;
     const previousOverflow = document.body.style.overflow;
@@ -1291,9 +1542,15 @@ function App() {
     reader.onload = () => {
       try {
         const imported = JSON.parse(String(reader.result || '{}'));
-        setCfg(current => EVENT_MODEL.importRecipeConfig(current, imported));
+        if (BLUEPRINT_HYDRATOR.isEventBlueprint(imported)) {
+          setCfg((current) => BLUEPRINT_HYDRATOR.hydrateBlueprintToConfig(current, imported, { model: EVENT_MODEL }).config);
+          setMode('create');
+          setStep(WIZARD.STEPS.findIndex((s) => s.id === 'review'));
+        } else {
+          setCfg(current => EVENT_MODEL.importRecipeConfig(current, imported));
+        }
       } catch (error) {
-        window.alert(`Could not import recipe JSON: ${error.message}`);
+        window.alert(`Could not import recipe or blueprint JSON: ${error.message}`);
       } finally {
         event.target.value = '';
       }
@@ -1444,9 +1701,12 @@ function App() {
             testState={testState}
             testError={testError}
             orgEvents={orgEvents}
+            showArchivedEvents={showArchivedEvents}
+            onToggleShowArchivedEvents={(checked) => setShowArchivedEvents(checked)}
             targetEvent={targetEvent}
-            onRefreshOrgEvents={loadOrgEvents}
+            onRefreshOrgEvents={() => loadOrgEvents()}
             onSelectTargetEvent={handleSelectTargetEvent}
+            onSnapshotTargetEvent={handleSnapshotTargetEvent}
             onArchiveTargetEvent={(evt) => runOrgEventAction('archive', evt)}
             onDeleteTargetEvent={(evt) => runOrgEventAction('delete', evt)}
             eventActionState={eventActionState}
@@ -1562,6 +1822,15 @@ function App() {
       <input ref={importInputRef} type="file" accept="application/json,.json" onChange={importRecipe} style={{ display: 'none' }} />
       {presetNameDraft !== null && (
         <PresetNameModal initialName={presetNameDraft} onSave={confirmSavePreset} onCancel={() => setPresetNameDraft(null)} />
+      )}
+      {snapshotModal && (
+        <BlueprintModal
+          blueprint={snapshotModal.blueprint}
+          sourceEvent={snapshotModal.sourceEvent}
+          onClose={() => setSnapshotModal(null)}
+          onCloneIntoCreator={handleCloneBlueprintIntoCreator}
+          onExportJson={handleExportBlueprintJson}
+        />
       )}
       {runRequest && (
         <RunModal

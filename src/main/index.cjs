@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, dialog, screen, ipcMain, safeStorage, shell } 
 const path = require('path');
 const fs = require('fs');
 const { startProxy, stopProxy, getProxyState } = require('./proxy-manager.cjs');
+const { resolveWindowBounds, loadWindowState, saveWindowState } = require('./window-state.cjs');
 
 // Encrypted settings store (issue #10): the renderer's connection settings
 // (org/event tokens, admin credentials) are encrypted with the OS user's
@@ -53,6 +54,10 @@ function themeFile() {
   return path.join(app.getPath('userData'), 'theme.txt');
 }
 
+function windowStateFile() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
 function readSavedTheme() {
   try {
     const value = fs.readFileSync(themeFile(), 'utf8').trim();
@@ -94,17 +99,17 @@ function getRendererEntry() {
 function createWindow() {
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
 
-  // Clamp the initial size to the current display's work area so the window
-  // never opens larger than the screen (e.g. small Windows Sandbox displays),
-  // which would push the sticky footer off-screen and make it unresizable.
-  const workArea = screen.getPrimaryDisplay().workAreaSize;
-  const width = Math.min(1480, workArea.width);
-  const height = Math.min(980, workArea.height);
+  // Restore last saved window bounds (clamped to currently connected displays so
+  // the window never opens off-screen or larger than a small display).
+  const statePath = windowStateFile();
+  const displays = [screen.getPrimaryDisplay(), ...screen.getAllDisplays().filter((d) => d.id !== screen.getPrimaryDisplay().id)];
+  const bounds = resolveWindowBounds(loadWindowState(statePath), displays);
 
   const savedTheme = readSavedTheme();
   const window = new BrowserWindow({
-    width,
-    height,
+    width: bounds.width,
+    height: bounds.height,
+    ...(bounds.x !== undefined && bounds.y !== undefined ? { x: bounds.x, y: bounds.y } : {}),
     show: false,
     frame: false,
     minWidth: 760,
@@ -120,11 +125,43 @@ function createWindow() {
     },
   });
 
+  // Persist size, position, and maximized state across restarts.
+  let saveBoundsTimer = null;
+  const persistWindowState = () => {
+    if (window.isDestroyed()) return;
+    const normal = window.getNormalBounds();
+    saveWindowState(statePath, {
+      width: normal.width,
+      height: normal.height,
+      x: normal.x,
+      y: normal.y,
+      maximized: window.isMaximized(),
+    });
+  };
+  const schedulePersistWindowState = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(() => {
+      saveBoundsTimer = null;
+      persistWindowState();
+    }, 250);
+    if (typeof saveBoundsTimer.unref === 'function') saveBoundsTimer.unref();
+  };
+  window.on('resize', schedulePersistWindowState);
+  window.on('move', schedulePersistWindowState);
+  window.on('close', () => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    persistWindowState();
+  });
+
   // Reveal only once the first frame is painted so dark mode never flashes white.
   let shown = false;
   const revealWindow = () => {
     if (shown || window.isDestroyed()) return;
     shown = true;
+    if (bounds.maximized) window.maximize();
     window.show();
   };
   window.once('ready-to-show', revealWindow);
@@ -145,8 +182,14 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  window.on('maximize', () => window.webContents.send('window:maximized', true));
-  window.on('unmaximize', () => window.webContents.send('window:maximized', false));
+  window.on('maximize', () => {
+    window.webContents.send('window:maximized', true);
+    schedulePersistWindowState();
+  });
+  window.on('unmaximize', () => {
+    window.webContents.send('window:maximized', false);
+    schedulePersistWindowState();
+  });
 
   // Menu.setApplicationMenu(null) also removes the default accelerators, so
   // re-register the dev ones we actually use.

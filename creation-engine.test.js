@@ -1446,3 +1446,41 @@ test('patchEvent loads existing bidders and items when running postCreateActivit
     /at least one section/i,
   );
 });
+
+test('createEvent batches large exact bidder sets through /bidders/bulk to avoid rate limiting', async () => {
+  const bidderUrls = [];
+  model.httpCreateEvent = async () => ({ ok: true, eventId: '8801', eventSlug: 'batched', adminUrl: 'https://cbodev2.com/events/batched' });
+  model.apiProxyCall = async (_proxyUrl, url, method, _headers, body) => {
+    if (url.includes('/bidders')) {
+      bidderUrls.push({ method, url, count: body?.bidders?.length || 1 });
+      return {
+        status: 200,
+        body: JSON.stringify({ data: (body.bidders || []).map((b, i) => ({ id: 500 + i, ...b })) }),
+      };
+    }
+    throw new Error(`Unexpected API call: ${method} ${url}`);
+  };
+
+  const exactRecords = Array.from({ length: 12 }, (_, i) => ({
+    bidder_number: 100 + i,
+    first_name: `First${i}`,
+    last_name: `Last${i}`,
+    email: `b${i}@sink.sendgrid.net`,
+    phone: '5551234567',
+    accept_texts: true,
+  }));
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'Batched Clone', slug: 'batched', startDate: '2026-06-01', endDate: '2026-06-02', onCallDate: '2026-06-02' },
+    bidders: { activeTab: 'exact', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 0 }, exact: { records: exactRecords } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 0, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    postCreateActivity: { enabled: false },
+  };
+
+  const result = await engine.createEvent(config, model.buildRecipe(config), noopProgress());
+  assert.equal(result.eventId, '8801');
+  assert.equal(bidderUrls.length, 1, '12 exact bidders should be sent in 1 /bidders/bulk POST, not 12 single POSTs');
+  assert.ok(bidderUrls[0].url.endsWith('/events/8801/bidders/bulk'));
+  assert.equal(bidderUrls[0].count, 12);
+});

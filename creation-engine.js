@@ -433,6 +433,19 @@
   // Shift every bulk item_number by `offset`. bulkQuantityItems/bulkDonationItems
   // are copies of the bulk records (not references), so they must shift too or
   // ticket-page attachment-by-number stops resolving.
+  // Batch exact records through /bulk once there are more than a handful so
+  // cloned events with 50-200 exact cohort bidders or items take 1-2 requests
+  // instead of tripping ClickBid's API rate limiter ("Too Many Attempts.").
+  const EXACT_BULK_THRESHOLD = 5;
+
+  function shiftItemListNumbers(items, offset) {
+    for (const record of items || []) {
+      if (record && record.item_number != null && Number.isFinite(Number(record.item_number))) {
+        record.item_number = Number(record.item_number) + offset;
+      }
+    }
+  }
+
   function shiftBulkItemNumbers(recipe, offset) {
     const lists = [
       recipe.items.bulk?.records || [],
@@ -886,12 +899,35 @@
         }
         seeded = seeded.concat(extractResourceItems(bulkResp));
       }
-      for (let index = 0; index < exactBidderRecords.length; index += 1) {
-        throwIfCancelled(signal);
-        const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
-        const record = extractCreatedRecord(oneResp);
-        if (record) seeded.push(record);
-        tracker.set('bidders', (bulkBidderRecords.length + index + 1) / totalBiddersTarget, 'Seeding bidders and items…');
+      if (exactBidderRecords.length > EXACT_BULK_THRESHOLD) {
+        let exactBulkResp;
+        try {
+          exactBulkResp = await bidderAdapter.createBulk(eventId, exactBidderRecords, (done) => {
+            tracker.set('bidders', (bulkBidderRecords.length + done) / totalBiddersTarget, 'Seeding bidders and items…');
+          });
+        } catch (err) {
+          if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+          if (!isBidderNumberCollision(err)) throw err;
+          const existing = extractResourceItems(await client.get(`/events/${eventId}/bidders?per_page=500`));
+          const maxExisting = maxRegularBidderNumber(existing);
+          const minPosted = exactBidderRecords.reduce((min, b) => Math.min(min, Number(b.bidder_number) || 1), Infinity);
+          const offset = maxExisting + 1 - minPosted;
+          if (offset <= 0) throw err;
+          progress.warn('bidders', `Exact bidder numbers collide with ${existing.length} existing bidder(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+          shiftBulkBidderNumbers(exactBidderRecords, offset);
+          exactBulkResp = await bidderAdapter.createBulk(eventId, exactBidderRecords, (done) => {
+            tracker.set('bidders', (bulkBidderRecords.length + done) / totalBiddersTarget, 'Seeding bidders and items…');
+          });
+        }
+        seeded = seeded.concat(extractResourceItems(exactBulkResp));
+      } else {
+        for (let index = 0; index < exactBidderRecords.length; index += 1) {
+          throwIfCancelled(signal);
+          const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
+          const record = extractCreatedRecord(oneResp);
+          if (record) seeded.push(record);
+          tracker.set('bidders', (bulkBidderRecords.length + index + 1) / totalBiddersTarget, 'Seeding bidders and items…');
+        }
       }
       if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
         progress.info('bidders', 'No bidders to create');
@@ -928,12 +964,39 @@
         seeded = seeded.concat(extractResourceItems(bulkResp));
       }
       const exactResults = [];
-      for (let index = 0; index < exactItemRecords.length; index += 1) {
-        throwIfCancelled(signal);
-        exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
-        const record = extractCreatedRecord(exactResults[index]);
-        if (record) seeded.push(record);
-        tracker.set('items', (bulkItemRecords.length + index + 1) / totalItemsTarget, 'Seeding bidders and items…');
+      if (exactItemRecords.length > EXACT_BULK_THRESHOLD) {
+        let exactBulkResp;
+        try {
+          exactBulkResp = await itemAdapter.createBulk(eventId, exactItemRecords, (done) => {
+            tracker.set('items', (bulkItemRecords.length + done) / totalItemsTarget, 'Seeding bidders and items…');
+          });
+        } catch (err) {
+          if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+          if (!isItemNumberCollision(err)) throw err;
+          const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+          const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
+          const minPosted = exactItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
+          const offset = maxExisting + 1 - minPosted;
+          if (offset <= 0) throw err;
+          progress.warn('items', `Exact item numbers collide with ${existing.length} existing item(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+          shiftItemListNumbers(exactItemRecords, offset);
+          shiftItemListNumbers(recipe.items.exactQuantityItems, offset);
+          shiftItemListNumbers(recipe.items.exactDonationItems, offset);
+          exactBulkResp = await itemAdapter.createBulk(eventId, exactItemRecords, (done) => {
+            tracker.set('items', (bulkItemRecords.length + done) / totalItemsTarget, 'Seeding bidders and items…');
+          });
+        }
+        const createdExactItems = extractResourceItems(exactBulkResp);
+        createdExactItems.forEach((rec, i) => { exactResults[i] = rec; });
+        seeded = seeded.concat(createdExactItems);
+      } else {
+        for (let index = 0; index < exactItemRecords.length; index += 1) {
+          throwIfCancelled(signal);
+          exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
+          const record = extractCreatedRecord(exactResults[index]);
+          if (record) seeded.push(record);
+          tracker.set('items', (bulkItemRecords.length + index + 1) / totalItemsTarget, 'Seeding bidders and items…');
+        }
       }
       if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
         progress.info('items', 'No items to create');
@@ -1351,12 +1414,35 @@
           }
           seeded = seeded.concat(extractResourceItems(bulkResp));
         }
-        for (let index = 0; index < exactBidderRecords.length; index += 1) {
-          throwIfCancelled(signal);
-          const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
-          const record = extractCreatedRecord(oneResp);
-          if (record) seeded.push(record);
-          tracker.set('bidders', (bulkBidderRecords.length + index + 1) / totalBiddersTarget, 'Adding bidders…');
+        if (exactBidderRecords.length > EXACT_BULK_THRESHOLD) {
+          let exactBulkResp;
+          try {
+            exactBulkResp = await bidderAdapter.createBulk(eventId, exactBidderRecords, (done) => {
+              tracker.set('bidders', (bulkBidderRecords.length + done) / totalBiddersTarget, 'Adding bidders…');
+            });
+          } catch (err) {
+            if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+            if (!isBidderNumberCollision(err)) throw err;
+            const existing = extractResourceItems(await client.get(`/events/${eventId}/bidders?per_page=500`));
+            const maxExisting = maxRegularBidderNumber(existing);
+            const minPosted = exactBidderRecords.reduce((min, b) => Math.min(min, Number(b.bidder_number) || 1), Infinity);
+            const offset = maxExisting + 1 - minPosted;
+            if (offset <= 0) throw err;
+            progress.warn('bidders', `Exact bidder numbers collide with ${existing.length} existing bidder(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+            shiftBulkBidderNumbers(exactBidderRecords, offset);
+            exactBulkResp = await bidderAdapter.createBulk(eventId, exactBidderRecords, (done) => {
+              tracker.set('bidders', (bulkBidderRecords.length + done) / totalBiddersTarget, 'Adding bidders…');
+            });
+          }
+          seeded = seeded.concat(extractResourceItems(exactBulkResp));
+        } else {
+          for (let index = 0; index < exactBidderRecords.length; index += 1) {
+            throwIfCancelled(signal);
+            const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
+            const record = extractCreatedRecord(oneResp);
+            if (record) seeded.push(record);
+            tracker.set('bidders', (bulkBidderRecords.length + index + 1) / totalBiddersTarget, 'Adding bidders…');
+          }
         }
         if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
           progress.info('bidders', 'No bidders configured to add');
@@ -1392,12 +1478,39 @@
           seeded = seeded.concat(extractResourceItems(bulkResp));
         }
         const exactResults = [];
-        for (let index = 0; index < exactItemRecords.length; index += 1) {
-          throwIfCancelled(signal);
-          exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
-          const record = extractCreatedRecord(exactResults[index]);
-          if (record) seeded.push(record);
-          tracker.set('items', (bulkItemRecords.length + index + 1) / totalItemsTarget, 'Adding items…');
+        if (exactItemRecords.length > EXACT_BULK_THRESHOLD) {
+          let exactBulkResp;
+          try {
+            exactBulkResp = await itemAdapter.createBulk(eventId, exactItemRecords, (done) => {
+              tracker.set('items', (bulkItemRecords.length + done) / totalItemsTarget, 'Adding items…');
+            });
+          } catch (err) {
+            if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+            if (!isItemNumberCollision(err)) throw err;
+            const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+            const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
+            const minPosted = exactItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
+            const offset = maxExisting + 1 - minPosted;
+            if (offset <= 0) throw err;
+            progress.warn('items', `Exact item numbers collide with ${existing.length} existing item(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+            shiftItemListNumbers(exactItemRecords, offset);
+            shiftItemListNumbers(recipe.items.exactQuantityItems, offset);
+            shiftItemListNumbers(recipe.items.exactDonationItems, offset);
+            exactBulkResp = await itemAdapter.createBulk(eventId, exactItemRecords, (done) => {
+              tracker.set('items', (bulkItemRecords.length + done) / totalItemsTarget, 'Adding items…');
+            });
+          }
+          const createdExactItems = extractResourceItems(exactBulkResp);
+          createdExactItems.forEach((rec, i) => { exactResults[i] = rec; });
+          seeded = seeded.concat(createdExactItems);
+        } else {
+          for (let index = 0; index < exactItemRecords.length; index += 1) {
+            throwIfCancelled(signal);
+            exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
+            const record = extractCreatedRecord(exactResults[index]);
+            if (record) seeded.push(record);
+            tracker.set('items', (bulkItemRecords.length + index + 1) / totalItemsTarget, 'Adding items…');
+          }
         }
         if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
           progress.info('items', 'No items configured to add');

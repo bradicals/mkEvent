@@ -29,6 +29,7 @@ const FALLBACK_REQUIRED = {
   'archive-event-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId'],
   'delete-event-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId'],
   'apply-event-setup-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
+  'snapshot-event-http': ['baseUrl', 'organizationId', 'orgToken', 'eventId'],
   'post-item-config-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId'],
   'post-create-activity-http': ['baseUrl', 'organizationId', 'adminEmail', 'adminPassword', 'eventId', 'eventSlug'],
 };

@@ -545,3 +545,36 @@ test('POST /fallback/archive-event-http and delete-event-http dispatch, validate
     }
   });
 });
+
+test('POST /fallback/snapshot-event-http dispatches, validates fields, and blocks prod cbo.io', async () => {
+  const stub = async (action, payload) => ({ ok: true, action, blueprint: { blueprintType: 'mkEvent.EventBlueprint', schemaVersion: 1, eventId: payload.eventId } });
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const okRes = await fetch(`${proxyBase}/fallback/snapshot-event-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2716', orgToken: 'tok', eventId: '501',
+      }),
+    });
+    const okJson = await okRes.json();
+    assert.strictEqual(okRes.status, 200);
+    assert.strictEqual(okJson.ok, true);
+    assert.strictEqual(okJson.action, 'snapshot-event-http');
+
+    const badRes = await fetch(`${proxyBase}/fallback/snapshot-event-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl: 'http://127.0.0.1', organizationId: '2716', eventId: '501' }),
+    });
+    assert.strictEqual(badRes.status, 400);
+
+    const prodRes = await fetch(`${proxyBase}/fallback/snapshot-event-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'https://cbo.io', organizationId: '2716', orgToken: 'tok', eventId: '501',
+      }),
+    });
+    assert.strictEqual(prodRes.status, 403);
+  });
+});

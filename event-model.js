@@ -2006,34 +2006,89 @@
     };
   }
 
-  async function listOrganizationEvents(apiConfig, { perPage = 100, page = 1 } = {}) {
+  async function fetchOrgEventsPages(apiConfig, queryParams, { maxPages = 10, forceArchived = null } = {}) {
+    const orgId = String(apiConfig?.organizationId || '').trim();
+    const token = String(apiConfig?.orgToken || '').trim();
+    const apiBaseUrl = apiConfig?.apiBaseUrl || apiBaseUrlFrom(apiConfig?.baseUrl);
+    const collected = [];
+    let lastMeta = null;
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      const params = new URLSearchParams(queryParams);
+      params.set('page', String(page));
+      const targetUrl = `${String(apiBaseUrl || '').replace(/\/$/, '')}/organizations/${encodeURIComponent(orgId)}/events?${params.toString()}`;
+      const result = await apiProxyCall(apiConfig?.proxyUrl, targetUrl, 'GET', {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      });
+      let body = {};
+      try { body = JSON.parse(result.body || '{}'); } catch (_) { body = {}; }
+      if (result.status < 200 || result.status >= 300) {
+        const err = new Error(body?.message || body?.error || `HTTP ${result.status}`);
+        err.status = result.status;
+        throw err;
+      }
+      const list = Array.isArray(body)
+        ? body
+        : Array.isArray(body?.data)
+          ? body.data
+          : Array.isArray(body?.data?.data)
+            ? body.data.data
+            : [];
+      for (const raw of list) {
+        const normalized = normalizeApiEventRecord(raw);
+        if (!normalized.id) continue;
+        if (forceArchived !== null) normalized.isArchived = Boolean(forceArchived);
+        collected.push(normalized);
+      }
+      lastMeta = body?.meta || body?.pagination || null;
+      const lastPage = Number(lastMeta?.last_page ?? body?.last_page ?? 1);
+      const perPage = Number(params.get('per_page') || 100);
+      if (list.length < perPage || page >= lastPage) break;
+    }
+
+    return { events: collected, meta: lastMeta };
+  }
+
+  async function listOrganizationEvents(apiConfig, { perPage = 500, includeArchived = false } = {}) {
     const orgId = String(apiConfig?.organizationId || '').trim();
     const token = String(apiConfig?.orgToken || '').trim();
     if (!orgId || !token) {
       throw new Error('Organization ID and org token are required to list organization events.');
     }
-    const apiBaseUrl = apiConfig?.apiBaseUrl || apiBaseUrlFrom(apiConfig?.baseUrl);
-    const targetUrl = `${String(apiBaseUrl || '').replace(/\/$/, '')}/organizations/${encodeURIComponent(orgId)}/events?per_page=${encodeURIComponent(perPage)}&page=${encodeURIComponent(page)}`;
-    const result = await apiProxyCall(apiConfig?.proxyUrl, targetUrl, 'GET', {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    });
-    let body = {};
-    try { body = JSON.parse(result.body || '{}'); } catch (_) { body = {}; }
-    if (result.status < 200 || result.status >= 300) {
-      throw new Error(body?.message || body?.error || `HTTP ${result.status}`);
+
+    // EventResource omits `is_archived` and defaults to oldest-first ordering, so
+    // filter server-side with `is_archived[eq]=0` + `sort=-id` to match ClickBid's
+    // active Organization Events view (newest first) across all pages.
+    try {
+      const activeRes = await fetchOrgEventsPages(
+        apiConfig,
+        { per_page: String(perPage), sort: '-id', 'is_archived[eq]': '0' },
+        { forceArchived: false },
+      );
+      let events = activeRes.events;
+      if (includeArchived) {
+        const archivedRes = await fetchOrgEventsPages(
+          apiConfig,
+          { per_page: String(perPage), sort: '-id', 'is_archived[eq]': '1' },
+          { forceArchived: true },
+        );
+        const seen = new Set(events.map((e) => e.id));
+        for (const evt of archivedRes.events) {
+          if (!seen.has(evt.id)) {
+            seen.add(evt.id);
+            events.push(evt);
+          }
+        }
+      }
+      return { events, meta: activeRes.meta };
+    } catch (err) {
+      // Fallback for older environments that don't support filter/sort query params.
+      if (err?.status === 422 || err?.status === 400) {
+        return fetchOrgEventsPages(apiConfig, { per_page: String(perPage) });
+      }
+      throw err;
     }
-    const list = Array.isArray(body)
-      ? body
-      : Array.isArray(body?.data)
-        ? body.data
-        : Array.isArray(body?.data?.data)
-          ? body.data.data
-          : [];
-    return {
-      events: list.map(normalizeApiEventRecord).filter((evt) => evt.id),
-      meta: body?.meta || body?.pagination || null,
-    };
   }
 
   async function fetchEventDetail(apiConfig, eventId) {
@@ -2069,6 +2124,8 @@
     postFallbackTool(proxyUrl, '/fallback/delete-event-http', payload, 'Delete event', opts);
   const httpApplyEventSetup = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/apply-event-setup-http', payload, 'HTTP event setup', opts);
+  const httpSnapshotEvent = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/snapshot-event-http', payload, 'Event snapshot', opts);
   const httpApplyPostItemConfig = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config', opts);
   const httpApplyPostCreateActivity = (proxyUrl, payload, opts) =>
@@ -2097,6 +2154,7 @@
     httpArchiveEvent,
     httpDeleteEvent,
     httpApplyEventSetup,
+    httpSnapshotEvent,
     httpApplyPostItemConfig,
     httpApplyPostCreateActivity,
     listOrganizationEvents,

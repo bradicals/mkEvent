@@ -7,6 +7,7 @@ const { spawn } = require('node:child_process');
 const { app } = require('electron');
 const { startProxyServer, closeServer } = require('./proxy-server.cjs');
 const adminHttp = require('./admin-http.cjs');
+const snapshotEngine = require('./snapshot-engine.cjs');
 
 let server = null;
 let proxyState = { started: false, command: 'node-inproc', pid: null, reason: '' };
@@ -409,6 +410,7 @@ function makeRunHttpAdmin(runBrowserFallback, log) {
     if (action === 'archive-event-http') return adminHttp.httpArchiveEvent(payload, { allowlist, sessionDir });
     if (action === 'delete-event-http') return adminHttp.httpDeleteEvent(payload, { allowlist, sessionDir });
     if (action === 'apply-event-setup-http') return adminHttp.httpApplyEventSetup(payload, { allowlist, sessionDir });
+    if (action === 'snapshot-event-http') return snapshotEngine.snapshotEvent(payload, { allowlist, sessionDir });
     if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist, sessionDir });
     if (action === 'post-create-activity-http') {
       let launchedHandoffId = null;

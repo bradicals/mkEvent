@@ -1587,12 +1587,14 @@ test('normalizeAuctionSettings keeps optional tax/FMV/checkout overrides unset b
   assert.equal(invalid.taxCalculationId, '');
 });
 
-test('listOrganizationEvents and fetchEventDetail normalize API v4 responses via proxy', async () => {
+test('listOrganizationEvents filters active events server-side (newest first), merges archived when requested, and fetchEventDetail normalizes details', async () => {
   const originalFetch = global.fetch;
+  const seenUrls = [];
   try {
     global.fetch = async (_proxyUrl, opts) => {
       const payload = JSON.parse(opts.body);
-      if (payload.url.includes('/organizations/2716/events')) {
+      seenUrls.push(payload.url);
+      if (payload.url.includes('/organizations/2716/events') && payload.url.includes('is_archived%5Beq%5D=0')) {
         return {
           ok: true,
           status: 200,
@@ -1605,10 +1607,31 @@ test('listOrganizationEvents and fetchEventDetail normalize API v4 responses via
                   id: 501,
                   slug: 'gala26',
                   organization_name: 'ClickBid QA Org',
-                  is_archived: false,
                   event_config: { event_name: 'Spring Gala', auction_start: '2026-06-01 09:00:00', event_closing: '2026-06-02 21:00:00', timezone: 'America/New_York' },
                 },
               ],
+              meta: { last_page: 1 },
+            }),
+          }),
+        };
+      }
+      if (payload.url.includes('/organizations/2716/events') && payload.url.includes('is_archived%5Beq%5D=1')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 400,
+                  slug: 'oldgala',
+                  organization_name: 'ClickBid QA Org',
+                  event_config: { event_name: 'Archived Gala' },
+                },
+              ],
+              meta: { last_page: 1 },
             }),
           }),
         };
@@ -1642,7 +1665,15 @@ test('listOrganizationEvents and fetchEventDetail normalize API v4 responses via
     assert.equal(events[0].slug, 'gala26');
     assert.equal(events[0].name, 'Spring Gala');
     assert.equal(events[0].organizationName, 'ClickBid QA Org');
+    assert.equal(events[0].isArchived, false);
     assert.equal(events[0].startDate, '2026-06-01');
+    assert.ok(seenUrls[0].includes('sort=-id'));
+
+    const withArchived = await model.listOrganizationEvents(api, { includeArchived: true });
+    assert.equal(withArchived.events.length, 2);
+    assert.equal(withArchived.events[0].isArchived, false);
+    assert.equal(withArchived.events[1].id, '400');
+    assert.equal(withArchived.events[1].isArchived, true);
 
     const detail = await model.fetchEventDetail(api, '501');
     assert.equal(detail.id, '501');
