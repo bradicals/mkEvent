@@ -1553,3 +1553,103 @@ test('importPresetConfig switches to the saved org profile for the preset enviro
   assert.equal(loaded.api.orgToken, 'dev2-token');
   assert.equal(loaded.api.selectedProfileId, 'dev2::2716');
 });
+
+test('normalizeAuctionSettings keeps optional tax/FMV/checkout overrides unset by default and validates explicit values', () => {
+  const defaults = model.normalizeAuctionSettings({}, model.DEFAULT_CONFIG.bidders);
+  assert.equal(defaults.mobileCheckout, null);
+  assert.equal(defaults.chargeQuantityImmediately, null);
+  assert.equal(defaults.autoAssignBidderNumber, null);
+  assert.equal(defaults.requireBidderNumberAtCheckin, null);
+  assert.equal(defaults.salesTaxPercent, '');
+  assert.equal(defaults.taxCalculationId, '');
+  assert.equal(defaults.showFmvPreview, null);
+  assert.equal(defaults.showFmvBrowse, null);
+  assert.equal(defaults.showFmvReceipt, null);
+
+  const custom = model.normalizeAuctionSettings({
+    mobileCheckout: true,
+    chargeQuantityImmediately: false,
+    salesTaxPercent: '7.25',
+    taxCalculationId: '3',
+    showFmvPreview: true,
+    showFmvReceipt: false,
+  }, model.DEFAULT_CONFIG.bidders);
+  assert.equal(custom.mobileCheckout, true);
+  assert.equal(custom.chargeQuantityImmediately, false);
+  assert.equal(custom.salesTaxPercent, '7.25');
+  assert.equal(custom.taxCalculationId, '3');
+  assert.equal(custom.showFmvPreview, true);
+  assert.equal(custom.showFmvBrowse, null);
+  assert.equal(custom.showFmvReceipt, false);
+
+  const invalid = model.normalizeAuctionSettings({ salesTaxPercent: '150', taxCalculationId: '9' }, model.DEFAULT_CONFIG.bidders);
+  assert.equal(invalid.salesTaxPercent, '');
+  assert.equal(invalid.taxCalculationId, '');
+});
+
+test('listOrganizationEvents and fetchEventDetail normalize API v4 responses via proxy', async () => {
+  const originalFetch = global.fetch;
+  try {
+    global.fetch = async (_proxyUrl, opts) => {
+      const payload = JSON.parse(opts.body);
+      if (payload.url.includes('/organizations/2716/events')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 501,
+                  slug: 'gala26',
+                  organization_name: 'ClickBid QA Org',
+                  is_archived: false,
+                  event_config: { event_name: 'Spring Gala', auction_start: '2026-06-01 09:00:00', event_closing: '2026-06-02 21:00:00', timezone: 'America/New_York' },
+                },
+              ],
+            }),
+          }),
+        };
+      }
+      if (payload.url.includes('/events/501')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              data: {
+                id: 501,
+                slug: 'gala26',
+                first_name: 'Alex',
+                last_name: 'Tester',
+                event_config: { event_name: 'Spring Gala', auction_start: '2026-06-01', event_closing: '2026-06-02', on_call: '2026-06-02', timezone: 'America/Chicago' },
+              },
+            }),
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${payload.url}`);
+    };
+
+    const api = { baseUrl: 'https://cbodev2.com', apiBaseUrl: 'https://cbodev2.com/api/v4', organizationId: '2716', orgToken: 'tok', proxyUrl: 'http://localhost:9999/proxy' };
+    const { events } = await model.listOrganizationEvents(api);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, '501');
+    assert.equal(events[0].slug, 'gala26');
+    assert.equal(events[0].name, 'Spring Gala');
+    assert.equal(events[0].organizationName, 'ClickBid QA Org');
+    assert.equal(events[0].startDate, '2026-06-01');
+
+    const detail = await model.fetchEventDetail(api, '501');
+    assert.equal(detail.id, '501');
+    assert.equal(detail.timezone, 'America/Chicago');
+    assert.equal(detail.contactFirstName, 'Alex');
+    assert.equal(detail.contactLastName, 'Tester');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

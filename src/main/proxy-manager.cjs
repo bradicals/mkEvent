@@ -406,6 +406,9 @@ function makeRunHttpAdmin(runBrowserFallback, log) {
     const signal = runEntry?.controller?.signal || null;
     if (signal?.aborted) throw createRunCancelledError();
     if (action === 'create-event-http') return adminHttp.httpCreateEvent(payload, { allowlist, sessionDir });
+    if (action === 'archive-event-http') return adminHttp.httpArchiveEvent(payload, { allowlist, sessionDir });
+    if (action === 'delete-event-http') return adminHttp.httpDeleteEvent(payload, { allowlist, sessionDir });
+    if (action === 'apply-event-setup-http') return adminHttp.httpApplyEventSetup(payload, { allowlist, sessionDir });
     if (action === 'post-item-config-http') return adminHttp.httpApplyPostItemConfig(payload, { allowlist, sessionDir });
     if (action === 'post-create-activity-http') {
       let launchedHandoffId = null;

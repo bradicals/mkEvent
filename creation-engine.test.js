@@ -1340,3 +1340,109 @@ test('createEvent emits monotonic weighted progress with phase labels through po
   assert.ok(updates.some((u) => /post-create/i.test(u.phase || '')), 'should emit post-create phase label');
   assert.ok(updates.some((u) => /credit-card/i.test(u.phase || '')), 'should emit browser CC phase label');
 });
+
+test('patchEvent applies only opted-in sections and auto-offsets bulk bidder number collisions', async () => {
+  const calls = [];
+  let bidderPostCount = 0;
+  model.apiProxyCall = async (_proxyUrl, url, method, _headers, body) => {
+    calls.push({ method, url, body });
+    if (method === 'PATCH' && url.endsWith('/events/501')) {
+      return { status: 200, body: JSON.stringify({ data: { id: 501, slug: 'gala26' } }) };
+    }
+    if (method === 'POST' && url.endsWith('/events/501/bidders/bulk')) {
+      bidderPostCount += 1;
+      if (bidderPostCount === 1) {
+        return { status: 422, body: JSON.stringify({ message: 'The bidder_number has already been taken.' }) };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({ data: (body.bidders || []).map((b, idx) => ({ id: 900 + idx, ...b })) }),
+      };
+    }
+    if (method === 'GET' && url.includes('/events/501/bidders')) {
+      return { status: 200, body: JSON.stringify({ data: [{ id: 1, bidder_number: 150 }] }) };
+    }
+    throw new Error(`Unexpected API call: ${method} ${url}`);
+  };
+  let setupCalledWith = null;
+  model.httpApplyEventSetup = async (_proxy, payload) => {
+    setupCalledWith = payload;
+    return { ok: true, eventId: '501', eventSlug: 'gala26', auctionSettings: { applied: [{ selector: '#onchange-max_bidding' }], skipped: [], warnings: [] }, ticketPages: null };
+  };
+
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    basics: { ...model.DEFAULT_CONFIG.basics, name: 'Renamed Gala', slug: 'gala26', startDate: '2026-07-01', endDate: '2026-07-02', onCallDate: '2026-07-02' },
+    bidders: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.bidders.bulk, count: 2, startNum: 100 }, exact: { records: [] } },
+    items: { activeTab: 'bulk', bulk: { ...model.DEFAULT_CONFIG.items.bulk, silentCount: 3, liveCount: 0, donationCount: 0 }, exact: { records: [] } },
+    auctionSettings: { ...model.DEFAULT_CONFIG.auctionSettings, enabled: true, maxBidding: true },
+    ticketPages: { ...model.DEFAULT_CONFIG.ticketPages, enabled: true },
+    postCreateActivity: { enabled: true },
+  };
+  const recipe = model.buildRecipe(config);
+  const result = await engine.patchEvent(
+    config,
+    { id: '501', slug: 'gala26', name: 'Spring Gala' },
+    recipe,
+    { basics: true, auctionSettings: true, bidders: true, items: false, ticketPages: false, postCreateActivity: false },
+    noopProgress(),
+  );
+
+  assert.equal(result.mode, 'patch');
+  assert.equal(result.eventId, '501');
+  assert.deepEqual(result.sectionsApplied, ['basics', 'auctionSettings', 'bidders']);
+  assert.equal(result.biddersAdded, 2);
+  assert.equal(result.itemsAdded, 0);
+  assert.equal(setupCalledWith.ticketPages.enabled, false, 'unselected ticketPages must not run');
+  assert.equal(calls.some((c) => c.url.includes('/items')), false, 'unselected items must not run');
+  const retryBidderPost = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/bidders/bulk'))[1];
+  assert.equal(retryBidderPost.body.bidders[0].bidder_number, 151, 'should shift past max existing bidder 150');
+  assert.equal(retryBidderPost.body.bidders[1].bidder_number, 152);
+});
+
+test('patchEvent loads existing bidders and items when running postCreateActivity alone', async () => {
+  model.apiProxyCall = async (_proxyUrl, url, method) => {
+    if (method === 'GET' && url.includes('/events/501/bidders')) {
+      return { status: 200, body: JSON.stringify({ data: [{ id: 10, bidder_number: 101 }] }) };
+    }
+    if (method === 'GET' && url.includes('/events/501/items')) {
+      return { status: 200, body: JSON.stringify({ data: [{ id: 20, item_number: 1, item_type_id: 10 }] }) };
+    }
+    throw new Error(`Unexpected API call: ${method} ${url}`);
+  };
+  let activityPayload = null;
+  model.httpApplyPostCreateActivity = async (_proxy, payload) => {
+    activityPayload = payload;
+    return { ok: true, postCreateActivity: { applied: [{ section: 'auctionActivity' }], skipped: [], warnings: [] } };
+  };
+
+  const config = {
+    ...model.DEFAULT_CONFIG,
+    api: { ...model.DEFAULT_CONFIG.api, env: 'dev2', organizationId: '1', orgToken: 'tok', adminEmail: 'a@b.com', adminPassword: 'pw' },
+    postCreateActivity: {
+      enabled: false, // explicitly selected via patchSections even if toggle was off
+      ticketPurchases: { enabled: false },
+      auctionActivity: { enabled: true, bidCount: 2, maxBidCount: 0, includeSilent: true, includeLive: false },
+      donationActivity: { enabled: false },
+      butlerCheckouts: { enabled: false },
+    },
+  };
+  const result = await engine.patchEvent(
+    config,
+    { id: '501', slug: 'gala26', name: 'Spring Gala' },
+    model.buildRecipe(config),
+    { postCreateActivity: true },
+    noopProgress(),
+  );
+
+  assert.equal(result.eventId, '501');
+  assert.equal(activityPayload.bidders.length, 1);
+  assert.equal(activityPayload.items.length, 1);
+  assert.equal(activityPayload.postCreateActivity.enabled, true);
+
+  await assert.rejects(
+    () => engine.patchEvent(config, { id: '501', slug: 'gala26' }, model.buildRecipe(config), {}, noopProgress()),
+    /at least one section/i,
+  );
+});

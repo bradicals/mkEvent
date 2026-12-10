@@ -263,6 +263,15 @@
       enableCrypto: false,
       enableLink: false,
       customPaymentTypes: ['Venmo', 'Zelle', 'Gift Card'],
+      mobileCheckout: null,
+      chargeQuantityImmediately: null,
+      autoAssignBidderNumber: null,
+      requireBidderNumberAtCheckin: null,
+      salesTaxPercent: '',
+      taxCalculationId: '',
+      showFmvPreview: null,
+      showFmvBrowse: null,
+      showFmvReceipt: null,
     },
     ticketPages: {
       enabled: false,
@@ -459,6 +468,23 @@
     return Number.isFinite(n) && n >= 0 ? String(n) : '';
   }
 
+  function normalizeOptionalBool(value) {
+    return typeof value === 'boolean' ? value : null;
+  }
+
+  function normalizeSalesTaxPercent(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    const num = Number(text);
+    if (!Number.isFinite(num) || num < 0 || num > 100) return '';
+    return String(num);
+  }
+
+  function normalizeTaxCalculationId(value) {
+    const text = String(value ?? '').trim();
+    return ['1', '2', '3'].includes(text) ? text : '';
+  }
+
   function normalizeAuctionSettings(section, bidderSection) {
     const defaults = DEFAULT_CONFIG.auctionSettings;
     const base = section || {};
@@ -484,6 +510,15 @@
       enableCrypto: Boolean(base.enableCrypto),
       enableLink: Boolean(base.enableLink),
       customPaymentTypes: normalizeCustomPaymentTypes(base.customPaymentTypes),
+      mobileCheckout: normalizeOptionalBool(base.mobileCheckout),
+      chargeQuantityImmediately: normalizeOptionalBool(base.chargeQuantityImmediately),
+      autoAssignBidderNumber: normalizeOptionalBool(base.autoAssignBidderNumber),
+      requireBidderNumberAtCheckin: normalizeOptionalBool(base.requireBidderNumberAtCheckin),
+      salesTaxPercent: normalizeSalesTaxPercent(base.salesTaxPercent),
+      taxCalculationId: normalizeTaxCalculationId(base.taxCalculationId),
+      showFmvPreview: normalizeOptionalBool(base.showFmvPreview),
+      showFmvBrowse: normalizeOptionalBool(base.showFmvBrowse),
+      showFmvReceipt: normalizeOptionalBool(base.showFmvReceipt),
     };
   }
 
@@ -1942,12 +1977,98 @@
     }
   }
 
+  function normalizeEventDateOnly(value) {
+    const text = String(value || '').trim();
+    const match = text.match(/^(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : '';
+  }
+
+  function normalizeApiEventRecord(raw) {
+    const item = raw && typeof raw === 'object' ? raw : {};
+    const cfg = item.event_config || item.eventConfig || {};
+    const id = item.id != null ? String(item.id) : '';
+    const slug = String(item.slug || cfg.slug || '').trim();
+    const name = String(cfg.event_name || item.event_name || item.name || slug || '').trim();
+    return {
+      id,
+      slug,
+      name,
+      organizationName: String(item.organization_name || cfg.organization_name || '').trim(),
+      startDate: normalizeEventDateOnly(cfg.auction_start || item.auction_start || item.start_date),
+      endDate: normalizeEventDateOnly(cfg.event_closing || item.event_closing || item.end_date),
+      onCallDate: normalizeEventDateOnly(cfg.on_call || item.on_call),
+      timezone: String(cfg.timezone || item.timezone || '').trim(),
+      contactFirstName: String(item.first_name || cfg.first_name || '').trim(),
+      contactLastName: String(item.last_name || cfg.last_name || '').trim(),
+      status: item.status != null ? item.status : null,
+      isArchived: Boolean(item.is_archived || item.archived),
+      raw: item,
+    };
+  }
+
+  async function listOrganizationEvents(apiConfig, { perPage = 100, page = 1 } = {}) {
+    const orgId = String(apiConfig?.organizationId || '').trim();
+    const token = String(apiConfig?.orgToken || '').trim();
+    if (!orgId || !token) {
+      throw new Error('Organization ID and org token are required to list organization events.');
+    }
+    const apiBaseUrl = apiConfig?.apiBaseUrl || apiBaseUrlFrom(apiConfig?.baseUrl);
+    const targetUrl = `${String(apiBaseUrl || '').replace(/\/$/, '')}/organizations/${encodeURIComponent(orgId)}/events?per_page=${encodeURIComponent(perPage)}&page=${encodeURIComponent(page)}`;
+    const result = await apiProxyCall(apiConfig?.proxyUrl, targetUrl, 'GET', {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    });
+    let body = {};
+    try { body = JSON.parse(result.body || '{}'); } catch (_) { body = {}; }
+    if (result.status < 200 || result.status >= 300) {
+      throw new Error(body?.message || body?.error || `HTTP ${result.status}`);
+    }
+    const list = Array.isArray(body)
+      ? body
+      : Array.isArray(body?.data)
+        ? body.data
+        : Array.isArray(body?.data?.data)
+          ? body.data.data
+          : [];
+    return {
+      events: list.map(normalizeApiEventRecord).filter((evt) => evt.id),
+      meta: body?.meta || body?.pagination || null,
+    };
+  }
+
+  async function fetchEventDetail(apiConfig, eventId) {
+    const id = String(eventId || '').trim();
+    const token = String(apiConfig?.orgToken || '').trim();
+    if (!id || !token) {
+      throw new Error('Event ID and org token are required to load event details.');
+    }
+    const apiBaseUrl = apiConfig?.apiBaseUrl || apiBaseUrlFrom(apiConfig?.baseUrl);
+    const targetUrl = `${String(apiBaseUrl || '').replace(/\/$/, '')}/events/${encodeURIComponent(id)}`;
+    const result = await apiProxyCall(apiConfig?.proxyUrl, targetUrl, 'GET', {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    });
+    let body = {};
+    try { body = JSON.parse(result.body || '{}'); } catch (_) { body = {}; }
+    if (result.status < 200 || result.status >= 300) {
+      throw new Error(body?.message || body?.error || `HTTP ${result.status}`);
+    }
+    const record = body?.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data : body;
+    return normalizeApiEventRecord(record);
+  }
+
   const browserFallbackCaptureSession = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/capture-session', payload, 'Browser 2FA login', opts);
   const browserFallbackCreateEvent = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/create-event', payload, 'Browser fallback', opts);
   const httpCreateEvent = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/create-event-http', payload, 'HTTP create', { ...(opts || {}), carryEventLikelyCreated: true });
+  const httpArchiveEvent = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/archive-event-http', payload, 'Archive event', opts);
+  const httpDeleteEvent = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/delete-event-http', payload, 'Delete event', opts);
+  const httpApplyEventSetup = (proxyUrl, payload, opts) =>
+    postFallbackTool(proxyUrl, '/fallback/apply-event-setup-http', payload, 'HTTP event setup', opts);
   const httpApplyPostItemConfig = (proxyUrl, payload, opts) =>
     postFallbackTool(proxyUrl, '/fallback/post-item-config-http', payload, 'HTTP post-item config', opts);
   const httpApplyPostCreateActivity = (proxyUrl, payload, opts) =>
@@ -1971,9 +2092,14 @@
     browserFallbackApplyPostCreateActivity,
     browserFallbackCreateEvent,
     cancelFallbackRun,
+    fetchEventDetail,
     httpCreateEvent,
+    httpArchiveEvent,
+    httpDeleteEvent,
+    httpApplyEventSetup,
     httpApplyPostItemConfig,
     httpApplyPostCreateActivity,
+    listOrganizationEvents,
     buildAdminEventUrl,
     buildPublicEventUrl,
     buildRecipe,

@@ -178,6 +178,7 @@
 
     get(path) { return this.request('GET', path); }
     post(path, body) { return this.request('POST', path, body); }
+    patch(path, body) { return this.request('PATCH', path, body); }
   }
 
   // ── ProgressReporter ──────────────────────────────────────────────────
@@ -403,6 +404,30 @@
   // helpers for the orchestrator's retry.
   function isItemNumberCollision(error) {
     return String(error?.message || '').toLowerCase().includes('item_number has already been taken');
+  }
+
+  function isBidderNumberCollision(error) {
+    const message = String(error?.message || '').toLowerCase();
+    return message.includes('bidder_number has already been taken') || message.includes('bidder number has already been taken');
+  }
+
+  // ClickBid reserves 474747 (Floor) and 585858 (Placeholder) as house bidder numbers.
+  const RESERVED_HOUSE_BIDDER_NUMBERS = new Set([474747, 585858]);
+
+  function maxRegularBidderNumber(bidders) {
+    return (bidders || []).reduce((max, b) => {
+      const n = Number(b?.bidder_number) || 0;
+      if (RESERVED_HOUSE_BIDDER_NUMBERS.has(n)) return max;
+      return Math.max(max, n);
+    }, 0);
+  }
+
+  function shiftBulkBidderNumbers(records, offset) {
+    for (const record of records || []) {
+      if (record && record.bidder_number != null && Number.isFinite(Number(record.bidder_number))) {
+        record.bidder_number = Number(record.bidder_number) + offset;
+      }
+    }
   }
 
   // Shift every bulk item_number by `offset`. bulkQuantityItems/bulkDonationItems
@@ -840,9 +865,25 @@
       throwIfCancelled(signal);
       let seeded = [];
       if (bulkBidderRecords.length > 0) {
-        const bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords, (done) => {
-          tracker.set('bidders', done / totalBiddersTarget, 'Seeding bidders and items…');
-        });
+        let bulkResp;
+        try {
+          bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords, (done) => {
+            tracker.set('bidders', done / totalBiddersTarget, 'Seeding bidders and items…');
+          });
+        } catch (err) {
+          if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+          if (!isBidderNumberCollision(err)) throw err;
+          const existing = extractResourceItems(await client.get(`/events/${eventId}/bidders?per_page=500`));
+          const maxExisting = maxRegularBidderNumber(existing);
+          const minPosted = bulkBidderRecords.reduce((min, b) => Math.min(min, Number(b.bidder_number) || 1), Infinity);
+          const offset = maxExisting + 1 - minPosted;
+          if (offset <= 0) throw err;
+          progress.warn('bidders', `Bidder numbers collide with ${existing.length} pre-existing bidder(s) — renumbering bulk bidders to start at ${minPosted + offset} and retrying…`);
+          shiftBulkBidderNumbers(bulkBidderRecords, offset);
+          bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords, (done) => {
+            tracker.set('bidders', done / totalBiddersTarget, 'Seeding bidders and items…');
+          });
+        }
         seeded = seeded.concat(extractResourceItems(bulkResp));
       }
       for (let index = 0; index < exactBidderRecords.length; index += 1) {
@@ -1088,6 +1129,440 @@
     }
   }
 
+  /**
+   * Patch / top-up an existing non-prod ClickBid event with opted-in sections only.
+   * @param {object} config       full mkEvent config (config.api has credentials)
+   * @param {object} targetEvent  { id, slug, name }
+   * @param {object} recipe       output of EventModel.buildRecipe(config)
+   * @param {object} sections     { basics, auctionSettings, bidders, items, ticketPages, postCreateActivity }
+   * @param {object} callbacks    { onLog, onProgress, signal, runId }
+   */
+  async function patchEvent(config, targetEvent, recipe, sections = {}, callbacks = {}) {
+    const eventId = String(targetEvent?.id || '').trim();
+    const initialSlug = String(targetEvent?.slug || '').trim();
+    if (!eventId || !initialSlug) {
+      throw new Error('Select an existing target event (ID and keyword) before applying a patch.');
+    }
+
+    const selected = {
+      basics: Boolean(sections.basics),
+      auctionSettings: Boolean(sections.auctionSettings),
+      bidders: Boolean(sections.bidders),
+      items: Boolean(sections.items),
+      ticketPages: Boolean(sections.ticketPages),
+      postCreateActivity: Boolean(sections.postCreateActivity),
+    };
+    const sectionsApplied = Object.entries(selected).filter(([, on]) => on).map(([k]) => k);
+    if (sectionsApplied.length === 0) {
+      throw new Error('Select at least one section to apply in the patch.');
+    }
+
+    const signal = callbacks?.signal || null;
+    const runId = callbacks?.runId || `patch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const progress = new ProgressReporter(callbacks);
+    const client = new ClickBidApiClient({
+      apiBaseUrl: recipe.environment.apiBaseUrl,
+      orgToken: config.api.orgToken,
+      proxyUrl: config.api.proxyUrl,
+      signal,
+    });
+
+    const bulkBidderRecords = selected.bidders ? (recipe.bidders.bulk?.records || []) : [];
+    const exactBidderRecords = selected.bidders ? (recipe.bidders.exact?.records || []) : [];
+    const bulkItemRecords = selected.items ? (recipe.items.bulk?.records || []) : [];
+    const exactItemRecords = selected.items ? (recipe.items.exact?.records || []) : [];
+    const hasSetupWork = selected.auctionSettings || selected.ticketPages;
+    const hasPostItemWork = selected.items && (
+      (recipe.items.bulkQuantityItems?.length || 0) > 0
+      || (recipe.items.exactQuantityItems?.length || 0) > 0
+      || (selected.ticketPages && hasTicketPageItemAttachments(recipe.ticketPages))
+    );
+    const hasCcPurchases = Boolean(
+      selected.postCreateActivity
+      && recipe.postCreateActivity?.ticketPurchases?.enabled !== false
+      && (Number(recipe.postCreateActivity?.ticketPurchases?.paymentMix?.credit_card) || 0) > 0,
+    );
+
+    const tracker = new WeightedProgress(progress, {
+      init: 4,
+      basics: selected.basics ? 12 : 0,
+      setup: hasSetupWork ? 22 : 0,
+      bidders: selected.bidders ? 18 : 0,
+      items: selected.items ? 18 : 0,
+      postItem: hasPostItemWork ? 8 : 0,
+      activityHttp: selected.postCreateActivity ? 22 : 0,
+      activityBrowser: hasCcPurchases ? 18 : 0,
+    });
+
+    const liveLabels = { activityHttp: '', activityBrowser: '' };
+    let eventSource = null;
+    const openProgressStream = () => {
+      if (eventSource || typeof EventSource !== 'function' || !config.api.proxyUrl || typeof MODEL.proxyToolUrl !== 'function') return;
+      try {
+        const url = MODEL.proxyToolUrl(config.api.proxyUrl, `/fallback/events?runId=${encodeURIComponent(runId)}`);
+        eventSource = new EventSource(url);
+        eventSource.onmessage = (msg) => {
+          try {
+            const evt = JSON.parse(msg.data || '{}');
+            if (evt.phase === 'activityHttp' || evt.phase === 'activityBrowser') {
+              if (evt.label) liveLabels[evt.phase] = evt.label;
+              const combined = [liveLabels.activityHttp, liveLabels.activityBrowser].filter(Boolean).join(' · ');
+              tracker.set(evt.phase, evt.ratio, combined || evt.label);
+            }
+          } catch (_) { /* ignore malformed SSE payload */ }
+        };
+      } catch (_) { eventSource = null; }
+    };
+    const closeProgressStream = () => {
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) { /* ignore */ }
+        eventSource = null;
+      }
+    };
+    const onAbort = () => {
+      closeProgressStream();
+      if (typeof MODEL.cancelFallbackRun === 'function') {
+        MODEL.cancelFallbackRun(config.api.proxyUrl, runId);
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        throw createCancelledError();
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const with2FARecovery = async (fn, phase, retryLabel) => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+        if (!err?.requires2FA) throw err;
+        progress.info('event', `Admin login requires 2FA; opening ${config.api.browser} so you can enter the code (window closes automatically once verified)…`);
+        tracker.set(phase, 0.25, 'Waiting for 2FA verification…');
+        await MODEL.browserFallbackCaptureSession(config.api.proxyUrl, {
+          runId,
+          baseUrl: recipe.environment.baseUrl,
+          organizationId: recipe.environment.organizationId,
+          browser: config.api.browser,
+          adminEmail: config.api.adminEmail,
+          adminPassword: config.api.adminPassword,
+          headed: true,
+        }, signal ? { signal } : undefined);
+        throwIfCancelled(signal);
+        progress.info('event', `2FA verified — ${retryLabel}`);
+        tracker.set(phase, 0.5, retryLabel);
+        return fn();
+      }
+    };
+
+    try {
+      let activeSlug = initialSlug;
+      progress.info('init', `Patching event #${eventId} (${targetEvent.name || activeSlug}) in ${recipe.environment.id}`);
+      progress.info('init', `Selected sections: ${sectionsApplied.join(', ')}`);
+      tracker.done('init', 'Applying patch…');
+
+      let basicsResult = null;
+      if (selected.basics) {
+        throwIfCancelled(signal);
+        tracker.set('basics', 0.2, 'Updating event basics…');
+        progress.run('event', `Updating basics for event #${eventId}…`);
+        const patchBody = {};
+        if (recipe.event.name) patchBody.event_name = recipe.event.name;
+        if (recipe.event.startDate) patchBody.auction_start = recipe.event.startDate;
+        if (recipe.event.endDate) patchBody.event_closing = recipe.event.endDate;
+        if (recipe.event.onCallDate) patchBody.on_call = recipe.event.onCallDate;
+        if (recipe.event.timezone) patchBody.timezone = recipe.event.timezone;
+        if (recipe.event.contactFirstName) patchBody.first_name = recipe.event.contactFirstName;
+        if (recipe.event.contactLastName) patchBody.last_name = recipe.event.contactLastName;
+        if (recipe.event.slug && recipe.event.slug.toLowerCase() !== activeSlug.toLowerCase()) {
+          patchBody.slug = recipe.event.slug;
+        }
+        basicsResult = await client.patch(`/events/${eventId}`, patchBody);
+        if (patchBody.slug) {
+          activeSlug = basicsResult?.slug || basicsResult?.data?.slug || patchBody.slug;
+        }
+        progress.ok('event', `Updated event #${eventId} basics (keyword=${activeSlug})`);
+        tracker.done('basics');
+      }
+
+      let setupResult = null;
+      if (hasSetupWork) {
+        throwIfCancelled(signal);
+        if (!config.api.adminEmail || !config.api.adminPassword) {
+          throw new Error('Admin login email and password in Settings are required to patch auction settings or ticket pages.');
+        }
+        tracker.set('setup', 0.15, 'Applying event setup…');
+        progress.run('settings', `Applying ${[selected.auctionSettings && 'auction settings', selected.ticketPages && 'ticket pages'].filter(Boolean).join(' & ')}…`);
+        const setupPayload = {
+          runId,
+          baseUrl: recipe.environment.baseUrl,
+          organizationId: recipe.environment.organizationId,
+          adminEmail: config.api.adminEmail,
+          adminPassword: config.api.adminPassword,
+          eventId,
+          eventSlug: activeSlug,
+          auctionSettings: selected.auctionSettings ? { ...recipe.auctionSettings, enabled: true } : { enabled: false },
+          ticketPages: selected.ticketPages ? { ...recipe.ticketPages, enabled: true } : { enabled: false },
+        };
+        setupResult = await with2FARecovery(
+          () => MODEL.httpApplyEventSetup(config.api.proxyUrl, setupPayload, signal ? { signal } : undefined),
+          'setup',
+          'continuing event setup over HTTP…',
+        );
+        if (selected.auctionSettings) {
+          logSectionResult(progress, 'settings', 'HTTP auction settings patch', setupResult?.auctionSettings, { logSkipped: true });
+        }
+        if (selected.ticketPages) {
+          logSectionResult(progress, 'ticket-pages', 'HTTP ticket pages patch', setupResult?.ticketPages, { logSkipped: true });
+        }
+        tracker.done('setup');
+      }
+
+      const bidderAdapter = new BidderAdapter(client, progress);
+      const itemAdapter = new ItemAdapter(client, progress);
+      const totalBiddersTarget = Math.max(1, bulkBidderRecords.length + exactBidderRecords.length);
+      const totalItemsTarget = Math.max(1, bulkItemRecords.length + exactItemRecords.length);
+
+      const seedPatchBidders = async () => {
+        if (!selected.bidders) return [];
+        throwIfCancelled(signal);
+        let seeded = [];
+        if (bulkBidderRecords.length > 0) {
+          let bulkResp;
+          try {
+            bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords, (done) => {
+              tracker.set('bidders', done / totalBiddersTarget, 'Adding bidders…');
+            });
+          } catch (err) {
+            if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+            if (!isBidderNumberCollision(err)) throw err;
+            const existing = extractResourceItems(await client.get(`/events/${eventId}/bidders?per_page=500`));
+            const maxExisting = maxRegularBidderNumber(existing);
+            const minPosted = bulkBidderRecords.reduce((min, b) => Math.min(min, Number(b.bidder_number) || 1), Infinity);
+            const offset = maxExisting + 1 - minPosted;
+            if (offset <= 0) throw err;
+            progress.warn('bidders', `Bidder numbers collide with ${existing.length} existing bidder(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+            shiftBulkBidderNumbers(bulkBidderRecords, offset);
+            bulkResp = await bidderAdapter.createBulk(eventId, bulkBidderRecords, (done) => {
+              tracker.set('bidders', done / totalBiddersTarget, 'Adding bidders…');
+            });
+          }
+          seeded = seeded.concat(extractResourceItems(bulkResp));
+        }
+        for (let index = 0; index < exactBidderRecords.length; index += 1) {
+          throwIfCancelled(signal);
+          const oneResp = await bidderAdapter.createOne(eventId, exactBidderRecords[index], index, exactBidderRecords.length);
+          const record = extractCreatedRecord(oneResp);
+          if (record) seeded.push(record);
+          tracker.set('bidders', (bulkBidderRecords.length + index + 1) / totalBiddersTarget, 'Adding bidders…');
+        }
+        if (bulkBidderRecords.length === 0 && exactBidderRecords.length === 0) {
+          progress.info('bidders', 'No bidders configured to add');
+        }
+        tracker.done('bidders');
+        return seeded;
+      };
+
+      const seedPatchItems = async () => {
+        if (!selected.items) return [];
+        throwIfCancelled(signal);
+        let seeded = [];
+        if (bulkItemRecords.length > 0) {
+          let bulkResp;
+          try {
+            bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords, (done) => {
+              tracker.set('items', done / totalItemsTarget, 'Adding items…');
+            });
+          } catch (err) {
+            if (isCancelledError(err) || signal?.aborted) throw createCancelledError();
+            if (!isItemNumberCollision(err)) throw err;
+            const existing = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+            const maxExisting = existing.reduce((max, item) => Math.max(max, Number(item.item_number) || 0), 0);
+            const minPosted = bulkItemRecords.reduce((min, item) => Math.min(min, Number(item.item_number) || 1), Infinity);
+            const offset = maxExisting + 1 - minPosted;
+            if (offset <= 0) throw err;
+            progress.warn('items', `Item numbers collide with ${existing.length} existing item(s) — renumbering to start at ${minPosted + offset} and retrying…`);
+            shiftBulkItemNumbers(recipe, offset);
+            bulkResp = await itemAdapter.createBulk(eventId, bulkItemRecords, (done) => {
+              tracker.set('items', done / totalItemsTarget, 'Adding items…');
+            });
+          }
+          seeded = seeded.concat(extractResourceItems(bulkResp));
+        }
+        const exactResults = [];
+        for (let index = 0; index < exactItemRecords.length; index += 1) {
+          throwIfCancelled(signal);
+          exactResults[index] = await itemAdapter.createOne(eventId, exactItemRecords[index], index, exactItemRecords.length);
+          const record = extractCreatedRecord(exactResults[index]);
+          if (record) seeded.push(record);
+          tracker.set('items', (bulkItemRecords.length + index + 1) / totalItemsTarget, 'Adding items…');
+        }
+        if (bulkItemRecords.length === 0 && exactItemRecords.length === 0) {
+          progress.info('items', 'No items configured to add');
+        }
+        tracker.done('items');
+
+        if (hasPostItemWork) {
+          let createdItemsByNumber = new Map();
+          if ((recipe.items.bulkQuantityItems?.length || 0) > 0 || (recipe.items.bulkDonationItems?.length || 0) > 0) {
+            createdItemsByNumber = new Map(seeded.map((item) => [String(item.item_number || ''), item]));
+          }
+          const createdQuantityItems = buildCreatedQuantityItems(recipe, exactResults, createdItemsByNumber);
+          const createdDonationItems = buildCreatedDonationItems(recipe, exactResults, createdItemsByNumber);
+          const needsPostItem = createdQuantityItems.length > 0
+            || (selected.ticketPages && (createdDonationItems.length > 0 || hasTicketPageItemAttachments(recipe.ticketPages)));
+          if (needsPostItem) {
+            if (!config.api.adminEmail || !config.api.adminPassword) {
+              progress.warn('ticket-pages', 'Skipping post-item config because admin credentials are missing in Settings.');
+            } else {
+              tracker.set('postItem', 0.2, 'Configuring quantity tiers & ticket attachments…');
+              progress.run('ticket-pages', 'Applying quantity tiers and ticket-page item attachments…');
+              const httpResult = await with2FARecovery(
+                () => MODEL.httpApplyPostItemConfig(config.api.proxyUrl, {
+                  runId,
+                  baseUrl: recipe.environment.baseUrl,
+                  organizationId: recipe.environment.organizationId,
+                  adminEmail: config.api.adminEmail,
+                  adminPassword: config.api.adminPassword,
+                  eventId,
+                  quantityItems: createdQuantityItems,
+                  donationItems: createdDonationItems,
+                  ticketPages: selected.ticketPages ? recipe.ticketPages : { enabled: false, pages: [] },
+                }, signal ? { signal } : undefined),
+                'postItem',
+                'continuing post-item config over HTTP…',
+              );
+              logSectionResult(progress, 'ticket-pages', 'HTTP post-item config', httpResult?.postItemConfig || {});
+            }
+          }
+          tracker.done('postItem');
+        }
+        return seeded;
+      };
+
+      const [createdBidders, createdItems] = await Promise.all([
+        seedPatchBidders(),
+        seedPatchItems(),
+      ]);
+      throwIfCancelled(signal);
+
+      let postCreateResult = null;
+      if (selected.postCreateActivity) {
+        if (!config.api.adminEmail || !config.api.adminPassword) {
+          throw new Error('Admin login email and password in Settings are required to run post-create activity.');
+        }
+        let activityBidders = createdBidders;
+        let activityItems = createdItems;
+        if (activityBidders.length === 0) {
+          progress.info('post-create', `Loading existing bidders for event #${eventId}…`);
+          activityBidders = extractResourceItems(await client.get(`/events/${eventId}/bidders?per_page=500`));
+        }
+        if (activityItems.length === 0) {
+          progress.info('post-create', `Loading existing items for event #${eventId}…`);
+          activityItems = extractResourceItems(await client.get(`/events/${eventId}/items?per_page=500`));
+        }
+        throwIfCancelled(signal);
+        openProgressStream();
+        tracker.set('activityHttp', 0.05, 'Running event activity (tickets, bids, donations)…');
+        progress.run('post-create', 'Applying event activity…');
+        const effectiveActivity = { ...recipe.postCreateActivity, enabled: true };
+        const httpResult = await with2FARecovery(
+          () => MODEL.httpApplyPostCreateActivity(config.api.proxyUrl, {
+            runId,
+            baseUrl: recipe.environment.baseUrl,
+            organizationId: recipe.environment.organizationId,
+            browser: config.api.browser,
+            adminEmail: config.api.adminEmail,
+            adminPassword: config.api.adminPassword,
+            eventId,
+            eventSlug: activeSlug,
+            ticketPages: recipe.ticketPages,
+            postCreateActivity: effectiveActivity,
+            bidders: activityBidders,
+            items: activityItems,
+          }, signal ? { signal } : undefined),
+          'activityHttp',
+          'continuing event activity over HTTP…',
+        );
+        throwIfCancelled(signal);
+        const httpPca = httpResult?.postCreateActivity || {};
+        postCreateResult = httpPca;
+        logSectionResult(progress, 'post-create', 'HTTP event activity', httpPca, { logSkipped: true });
+        liveLabels.activityHttp = '';
+        tracker.done('activityHttp');
+
+        const retryCc = httpPca?.browserRetryTicketPurchases;
+        if (retryCc && retryCc.count > 0) {
+          tracker.set('activityBrowser', 0.1, liveLabels.activityBrowser || `Running ${retryCc.count} credit-card checkout(s) in background browser…`);
+          progress.info('post-create', `Handing ${retryCc.count} credit-card ticket purchase(s) to browser checkout…`);
+          const scopedRecipe = {
+            ...recipe,
+            event: { ...recipe.event, slug: activeSlug },
+            postCreateActivity: {
+              ...effectiveActivity,
+              ticketPurchases: {
+                ...(effectiveActivity.ticketPurchases || {}),
+                enabled: true,
+                purchaseCount: retryCc.count,
+                donationPurchaseCount: retryCc.donationCount || 0,
+                addDonation: (retryCc.donationCount || 0) > 0,
+                donationAmount: retryCc.donationAmount ?? effectiveActivity.ticketPurchases?.donationAmount ?? 0,
+                paymentMethod: 'credit_card',
+                paymentMix: { credit_card: retryCc.count, check: 0, cash: 0, invoice: 0 },
+              },
+              auctionActivity: { enabled: false },
+              donationActivity: { enabled: false },
+              butlerCheckouts: { enabled: false },
+            },
+          };
+          await new BrowserPostCreateActivityAdapter(progress).apply(
+            config,
+            scopedRecipe,
+            eventId,
+            [],
+            [],
+            {
+              runId,
+              skipAdminLogin: true,
+              skipDirectStripe: true,
+              publicTicketUrl: retryCc.publicUrl || '',
+              headed: Boolean(retryCc.requiresInteractiveRecaptcha),
+              requiresInteractiveRecaptcha: Boolean(retryCc.requiresInteractiveRecaptcha),
+              purchaseOrdinals: retryCc.ordinals || null,
+              ...(retryCc.handoffId ? { handoffId: retryCc.handoffId } : {}),
+            },
+            { signal },
+          );
+        }
+        tracker.done('activityBrowser');
+      }
+
+      throwIfCancelled(signal);
+      tracker.finish('Patch applied');
+      progress.ok('done', `Patch applied to event #${eventId} (${recipe.environment.id}/${activeSlug})`);
+
+      return {
+        mode: 'patch',
+        eventId,
+        eventSlug: activeSlug,
+        sectionsApplied,
+        basics: basicsResult,
+        auctionSettings: setupResult?.auctionSettings || null,
+        ticketPages: setupResult?.ticketPages || null,
+        biddersAdded: createdBidders.length,
+        itemsAdded: createdItems.length,
+        postCreateActivity: postCreateResult,
+        adminUrl: MODEL.buildAdminEventUrl(recipe.environment.baseUrl, activeSlug),
+        publicUrl: setupResult?.publicUrl || MODEL.buildPublicEventUrl(recipe.environment.baseUrl, activeSlug),
+      };
+    } finally {
+      closeProgressStream();
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   return {
     ClickBidApiClient,
     ProgressReporter,
@@ -1096,6 +1571,7 @@
     ItemAdapter,
     BrowserFallbackAdapter,
     createEvent,
+    patchEvent,
     getHostedEventRouteStatus,
     setHostedEventRouteStatus,
   };

@@ -556,26 +556,63 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
   if (requested.adminFeeDescription) {
     configOverrides.push(['cc_fee_description', '[name="cc_fee_description"]', String(requested.adminFeeDescription)]);
   }
-
-  const changedFields = [];
-  let showRegisterChanged = false;
-  for (const [fieldName, selector, targetValue] of configOverrides) {
-    if (scraped.disabled.has(fieldName)) {
-      record({ selector, skipped: true, reason: 'field disabled' });
-      continue;
-    }
-    if (!(fieldName in form)) {
-      record({ selector, skipped: true, reason: 'field not present' });
-      continue;
-    }
-    if (String(form[fieldName]) === String(targetValue)) {
-      record({ selector, skipped: true, reason: targetValue === '' ? 'already blank' : 'already set', value: targetValue });
-      continue;
-    }
-    form[fieldName] = String(targetValue);
-    changedFields.push({ selector, value: String(targetValue) });
-    if (fieldName === 'show_register') showRegisterChanged = true;
+  if (typeof requested.mobileCheckout === 'boolean') {
+    configOverrides.push(['mobile_checkout', '#onchange-mobile_checkout', boolVal(requested.mobileCheckout)]);
   }
+  if (typeof requested.chargeQuantityImmediately === 'boolean') {
+    configOverrides.push(['quantity_charge_immediately', '#onchange-quantity_charge_immediately', boolVal(requested.chargeQuantityImmediately)]);
+  }
+  if (typeof requested.autoAssignBidderNumber === 'boolean') {
+    configOverrides.push(['auto_assign_bidder_number', '#onchange-auto_assign_bidder_number', boolVal(requested.autoAssignBidderNumber)]);
+  }
+  if (typeof requested.requireBidderNumberAtCheckin === 'boolean') {
+    configOverrides.push(['require_bidder_number_at_checkin', '#onchange-require_bidder_number_at_checkin', boolVal(requested.requireBidderNumberAtCheckin)]);
+  }
+
+  const taxOverrides = [];
+  if (requested.salesTaxPercent !== undefined && requested.salesTaxPercent !== null && String(requested.salesTaxPercent).trim() !== '') {
+    taxOverrides.push(['state_sales_tax', '#onblur_ut-state_sales_tax', String(requested.salesTaxPercent).trim()]);
+  }
+  if (requested.taxCalculationId !== undefined && requested.taxCalculationId !== null && String(requested.taxCalculationId).trim() !== '') {
+    taxOverrides.push(['tax_calculation_id', '#onchange_ut-tax_calculation_id', String(requested.taxCalculationId).trim()]);
+  }
+
+  const featureOverrides = [];
+  if (typeof requested.showFmvPreview === 'boolean') {
+    featureOverrides.push(['show_fmv_preview', '#onchange_uf-show_fmv_preview', boolVal(requested.showFmvPreview)]);
+  }
+  if (typeof requested.showFmvBrowse === 'boolean') {
+    featureOverrides.push(['show_fmv_browse', '#onchange_uf-show_fmv_browse', boolVal(requested.showFmvBrowse)]);
+  }
+  if (typeof requested.showFmvReceipt === 'boolean') {
+    featureOverrides.push(['show_fmv_receipt', '#onchange_uf-show_fmv_receipt', boolVal(requested.showFmvReceipt)]);
+  }
+
+  const collectDiffs = (overrides) => {
+    const changed = [];
+    for (const [fieldName, selector, targetValue] of overrides) {
+      if (scraped.disabled.has(fieldName)) {
+        record({ selector, skipped: true, reason: 'field disabled' });
+        continue;
+      }
+      if (!(fieldName in form)) {
+        record({ selector, skipped: true, reason: 'field not present' });
+        continue;
+      }
+      if (String(form[fieldName]) === String(targetValue)) {
+        record({ selector, skipped: true, reason: targetValue === '' ? 'already blank' : 'already set', value: targetValue });
+        continue;
+      }
+      form[fieldName] = String(targetValue);
+      changed.push({ fieldName, selector, value: String(targetValue) });
+    }
+    return changed;
+  };
+
+  const changedFields = collectDiffs(configOverrides);
+  const changedTaxFields = collectDiffs(taxOverrides);
+  const changedFeatureFields = collectDiffs(featureOverrides);
+  const showRegisterChanged = changedFields.some((f) => f.fieldName === 'show_register');
 
   if (changedFields.length > 0) {
     try {
@@ -595,6 +632,50 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
       }
     } catch (error) {
       warnings.push({ setting: 'post_user_config', message: error.message });
+    }
+  }
+
+  if (changedTaxFields.length > 0) {
+    try {
+      const taxForm = { ...form, slug: form.slug || eventSlug };
+      const saveResp = await session.request('POST', `${base}/ajax/post_user_taxes.php`, {
+        form: taxForm,
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `${base}/admin/auction_settings.php?expand=payments`,
+        },
+      });
+      const saveBody = parseJsonSafe(saveResp.body);
+      const ok = saveResp.status < 400 && (saveBody.resultCode === '001' || saveBody.success === true);
+      if (ok) {
+        for (const f of changedTaxFields) record({ selector: f.selector, applied: true, value: f.value });
+      } else {
+        warnings.push({ setting: 'post_user_taxes', message: saveBody.reason || saveBody.error || saveBody.message || `HTTP ${saveResp.status}` });
+      }
+    } catch (error) {
+      warnings.push({ setting: 'post_user_taxes', message: error.message });
+    }
+  }
+
+  if (changedFeatureFields.length > 0) {
+    try {
+      const featureForm = { ...form, slug: form.slug || eventSlug };
+      const saveResp = await session.request('POST', `${base}/ajax/post_user_features.php`, {
+        form: featureForm,
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `${base}/admin/auction_settings.php?expand=payments`,
+        },
+      });
+      const saveBody = parseJsonSafe(saveResp.body);
+      const ok = saveResp.status < 400 && (saveBody.resultCode === '001' || saveBody.success === true);
+      if (ok) {
+        for (const f of changedFeatureFields) record({ selector: f.selector, applied: true, value: f.value });
+      } else {
+        warnings.push({ setting: 'post_user_features', message: saveBody.reason || saveBody.error || saveBody.message || `HTTP ${saveResp.status}` });
+      }
+    } catch (error) {
+      warnings.push({ setting: 'post_user_features', message: error.message });
     }
   }
 
@@ -639,44 +720,66 @@ async function httpApplyAuctionSettings(entry, eventId, eventSlug, settings) {
   }
 
   if (Array.isArray(requested.customPaymentTypes) && requested.customPaymentTypes.length) {
-    let csrf = session.laravelCsrf || scrapeCsrfMeta(pageResp.body);
-    if (!csrf && session.organizationId) {
-      const orgPage = await session.request('GET', `${base}/app/public/organizations/${session.organizationId}/events`).catch(() => null);
-      csrf = scrapeCsrfMeta(orgPage?.body || '');
-      if (csrf) session.laravelCsrf = csrf;
-    }
-    const xsrfCookie = session.jar.get('XSRF-TOKEN');
-    const xsrfHeader = safeDecodeUriComponent(xsrfCookie);
+    const existingRows = scrapeCustomPaymentTypeRows(pageResp.body);
     const createdTypeMap = new Map();
-    const customTypeResults = await mapWithConcurrency(requested.customPaymentTypes, 4, async (name) => {
-      try {
-        const r = await session.request('POST', `${base}/app/public/admin/${eventSlug}/custom-payment-types`, {
-          json: { name },
-          headers: {
-            'X-Requested-With': 'XMLHttpRequest',
-            Origin: base,
-            Referer: `${base}/admin/auction_settings.php?expand=payments`,
-            ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}),
-            ...(xsrfHeader ? { 'X-XSRF-TOKEN': xsrfHeader } : {}),
-          },
-        });
-        const body = parseJsonSafe(r.body);
-        if (r.status < 400 && body.success) {
-          return { ok: true, name, id: body.custom_payment_type?.id };
-        }
-        return { ok: false, name, message: body.message || `HTTP ${r.status}` };
-      } catch (error) {
-        return { ok: false, name, message: error.message };
-      }
-    });
-    for (const res of customTypeResults) {
-      if (res.ok) {
-        record({ setting: 'customPaymentTypes', applied: true, name: res.name, id: res.id });
-        if (res.id) {
-          createdTypeMap.set(res.name.toLowerCase(), { id: String(res.id), name: res.name });
-        }
+    for (const [k, v] of existingRows) {
+      createdTypeMap.set(k, v);
+    }
+    const missingNames = [];
+    const seenRequested = new Set();
+    for (const rawName of requested.customPaymentTypes) {
+      const name = String(rawName || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seenRequested.has(key)) continue;
+      seenRequested.add(key);
+      if (existingRows.has(key)) {
+        const match = existingRows.get(key);
+        record({ setting: 'customPaymentTypes', skipped: true, reason: 'already exists', name: match.name || name, id: match.id });
       } else {
-        warnings.push({ setting: 'customPaymentTypes', name: res.name, message: res.message });
+        missingNames.push(name);
+      }
+    }
+
+    if (missingNames.length > 0) {
+      let csrf = session.laravelCsrf || scrapeCsrfMeta(pageResp.body);
+      if (!csrf && session.organizationId) {
+        const orgPage = await session.request('GET', `${base}/app/public/organizations/${session.organizationId}/events`).catch(() => null);
+        csrf = scrapeCsrfMeta(orgPage?.body || '');
+        if (csrf) session.laravelCsrf = csrf;
+      }
+      const xsrfCookie = session.jar.get('XSRF-TOKEN');
+      const xsrfHeader = safeDecodeUriComponent(xsrfCookie);
+      const customTypeResults = await mapWithConcurrency(missingNames, 4, async (name) => {
+        try {
+          const r = await session.request('POST', `${base}/app/public/admin/${eventSlug}/custom-payment-types`, {
+            json: { name },
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              Origin: base,
+              Referer: `${base}/admin/auction_settings.php?expand=payments`,
+              ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}),
+              ...(xsrfHeader ? { 'X-XSRF-TOKEN': xsrfHeader } : {}),
+            },
+          });
+          const body = parseJsonSafe(r.body);
+          if (r.status < 400 && body.success) {
+            return { ok: true, name, id: body.custom_payment_type?.id };
+          }
+          return { ok: false, name, message: body.message || `HTTP ${r.status}` };
+        } catch (error) {
+          return { ok: false, name, message: error.message };
+        }
+      });
+      for (const res of customTypeResults) {
+        if (res.ok) {
+          record({ setting: 'customPaymentTypes', applied: true, name: res.name, id: res.id });
+          if (res.id) {
+            createdTypeMap.set(res.name.toLowerCase(), { id: String(res.id), name: res.name });
+          }
+        } else {
+          warnings.push({ setting: 'customPaymentTypes', name: res.name, message: res.message });
+        }
       }
     }
     if (createdTypeMap.size > 0) {
@@ -1096,6 +1199,9 @@ async function httpApplyEventSetup(payload, { fetchImpl = fetch, allowlist, sess
   }, async (entry) => {
     const { auctionSettings, ticketPages } = await applyEventSetupWithEntry(entry, eventId, eventSlug, payload);
     return {
+      ok: true,
+      eventId,
+      eventSlug,
       auctionSettings,
       ticketPages,
       publicUrl: ticketPages?.publicUrl || ticketPagePublicUrl(base, eventSlug),
@@ -2604,6 +2710,61 @@ async function httpApplyPostCreateActivity(payload, {
   });
 }
 
+async function httpManageOrgEvent(operation, payload, { fetchImpl = fetch, allowlist, sessionPool, sessionDir } = {}) {
+  if (operation !== 'archive-event' && operation !== 'delete-event') {
+    throw new Error(`Unsupported org event operation: ${operation}`);
+  }
+  const base = String(payload.baseUrl || '').replace(/\/$/, '');
+  const eventId = String(payload.eventId || '').trim();
+  if (!eventId) throw new Error('Missing eventId.');
+  return withAdminSession({
+    fetchImpl,
+    baseUrl: base,
+    adminEmail: payload.adminEmail,
+    adminPassword: payload.adminPassword,
+    organizationId: payload.organizationId,
+    allowlist,
+    sessionPool,
+    sessionDir,
+  }, async (entry) => {
+    const resp = await entry.session.request('POST', `${base}/ajax/admin/organization/events.php`, {
+      form: {
+        action: operation,
+        eventId,
+      },
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: `${base}/app/public/organizations/${payload.organizationId}/events`,
+      },
+    });
+    if (isLoginOrOrgBounce(resp)) {
+      const err = new Error(`Admin session expired during ${operation}.`);
+      err.sessionExpired = true;
+      throw err;
+    }
+    const json = parseJsonSafe(resp.body);
+    if (resp.status >= 400 || json.success !== true) {
+      const msg = json.message || json.error || `HTTP ${resp.status}`;
+      throw new Error(`${operation === 'delete-event' ? 'Delete' : 'Archive'} event failed: ${msg}`);
+    }
+    return {
+      ok: true,
+      action: operation,
+      eventId,
+      message: json.message || (operation === 'delete-event' ? 'Event has been deleted' : 'Event has been archived'),
+      canCreateEvents: json.canCreateEvents,
+    };
+  });
+}
+
+function httpArchiveEvent(payload, opts) {
+  return httpManageOrgEvent('archive-event', payload, opts);
+}
+
+function httpDeleteEvent(payload, opts) {
+  return httpManageOrgEvent('delete-event', payload, opts);
+}
+
 module.exports = {
   createJar,
   createSessionPool,
@@ -2615,6 +2776,8 @@ module.exports = {
   scrapeButlerCheckoutHtml,
   adminLogin,
   httpCreateEvent,
+  httpArchiveEvent,
+  httpDeleteEvent,
   httpApplyEventSetup,
   httpApplyAuctionSettings,
   httpApplyTicketPages,

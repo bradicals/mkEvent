@@ -12,7 +12,17 @@ function formatElapsed(seconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
-export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }) {
+export function RunModal({
+  mode = 'create',
+  targetEvent = null,
+  patchSections = null,
+  config,
+  recipe,
+  onClose,
+  onCreated,
+  onCreateAnother,
+}) {
+  const isPatch = mode === 'patch';
   const [lines, setLines] = useState([]);
   const [progress, setProgress] = useState(0);
   const [phaseLabel, setPhaseLabel] = useState('Starting…');
@@ -62,7 +72,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
       setLines([]);
 
       try {
-        const created = await CreationEngine.createEvent(config, recipe, {
+        const callbacks = {
           signal: controller.signal,
           onLog(entry) {
             if (!activeRef.current) return;
@@ -73,24 +83,29 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
             setProgress(percent);
             if (phase) setPhaseLabel(phase);
           },
-        });
+        };
+        const created = isPatch
+          ? await CreationEngine.patchEvent(config, targetEvent, recipe, patchSections, callbacks)
+          : await CreationEngine.createEvent(config, recipe, callbacks);
 
         if (!activeRef.current) return;
         setResult(created);
         setError('');
         setStatus('success');
         setProgress(100);
-        setPhaseLabel('Event ready');
-        onCreatedRef.current?.({
-          env: recipe.environment.id,
-          eventName: recipe.event.name || 'Untitled event',
-          slug: recipe.event.slug,
-          eventId: created?.eventId || '',
-          adminUrl: created?.adminUrl || '',
-          publicUrl: created?.publicUrl || '',
-          bidderCount: recipe.bidders.count,
-          itemCount: recipe.items.count,
-        });
+        setPhaseLabel(isPatch ? 'Patch applied' : 'Event ready');
+        if (!isPatch) {
+          onCreatedRef.current?.({
+            env: recipe.environment.id,
+            eventName: recipe.event.name || 'Untitled event',
+            slug: recipe.event.slug,
+            eventId: created?.eventId || '',
+            adminUrl: created?.adminUrl || '',
+            publicUrl: created?.publicUrl || '',
+            bidderCount: recipe.bidders.count,
+            itemCount: recipe.items.count,
+          });
+        }
       } catch (runError) {
         if (!activeRef.current) return;
         const wasCancelled = Boolean(
@@ -107,17 +122,17 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
           setPhaseLabel('Cancelled');
           return;
         }
-        const message = runError?.message || 'Unknown creation error';
+        const message = runError?.message || (isPatch ? 'Unknown patch error' : 'Unknown creation error');
         appendLine({ kind: 'error', tag: 'fatal', msg: message });
         setError(message);
         setStatus('error');
-        setPhaseLabel('Creation failed');
+        setPhaseLabel(isPatch ? 'Patch failed' : 'Creation failed');
       }
     };
 
     run();
     return () => { activeRef.current = false; };
-  }, [appendLine, config, recipe]);
+  }, [appendLine, config, isPatch, patchSections, recipe, targetEvent]);
 
   useEffect(() => {
     if (status !== 'running') return undefined;
@@ -147,15 +162,19 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
   }, [isRunning, onClose]);
 
   const isKeywordConflict = isError && /keyword .* already in use/i.test(error);
-  const title = isSuccess
-    ? 'Event created'
-    : isCancelled
-      ? 'Event creation cancelled'
-      : isKeywordConflict
-        ? 'Event keyword already in use'
-        : isError
-          ? 'Event creation failed'
-          : 'Creating event…';
+  const effectiveSlug = result?.eventSlug || (isPatch ? targetEvent?.slug : recipe.event.slug) || recipe.event.slug;
+  const effectiveName = (isPatch ? (patchSections?.basics ? recipe.event.name : targetEvent?.name) : recipe.event.name) || 'Untitled event';
+  const title = isPatch
+    ? (isSuccess ? 'Patch applied' : isCancelled ? 'Patch cancelled' : isError ? 'Patch failed' : 'Patching event…')
+    : (isSuccess
+      ? 'Event created'
+      : isCancelled
+        ? 'Event creation cancelled'
+        : isKeywordConflict
+          ? 'Event keyword already in use'
+          : isError
+            ? 'Event creation failed'
+            : 'Creating event…');
   const verificationError = result?.verification?.error || '';
 
   const footerText = isSuccess
@@ -191,6 +210,20 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
   };
 
   const copyPayload = useMemo(() => {
+    if (isPatch) {
+      return [
+        `Mode: Patch`,
+        `Environment: ${recipe.environment.id}`,
+        `Event name: ${effectiveName}`,
+        `Event keyword: ${effectiveSlug}`,
+        `Event ID: ${result?.eventId || targetEvent?.id || '(unknown)'}`,
+        `Sections applied: ${(result?.sectionsApplied || []).join(', ') || 'none'}`,
+        `Bidders added: ${result?.biddersAdded ?? 0}`,
+        `Items added: ${result?.itemsAdded ?? 0}`,
+        `Admin URL: ${result?.adminUrl || '(unavailable)'}`,
+        `Public URL: ${result?.publicUrl || '(unavailable)'}`,
+      ].join('\n');
+    }
     const verificationSummary = verificationError
       ? `Verification: FAILED — ${verificationError}`
       : 'Verification: OK';
@@ -206,7 +239,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
       `Items: ${recipe.items.count}`,
       verificationSummary,
     ].join('\n');
-  }, [recipe, result, verificationError]);
+  }, [effectiveName, effectiveSlug, isPatch, recipe, result, targetEvent, verificationError]);
 
   const copySummary = async () => {
     try {
@@ -282,7 +315,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
 
   return (
     <div className="run-overlay">
-      <div className="run-modal" role="dialog" aria-label="Creating event">
+      <div className="run-modal" role="dialog" aria-label={isPatch ? 'Patching event' : 'Creating event'}>
         <div className="run-head">
           {statusIcon}
           <div className="title">{title}</div>
@@ -315,10 +348,10 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
           {(isSuccess || isError || isCancelled) && (
             <div className={`run-result ${isError ? 'is-error' : ''} ${isCancelled ? 'is-cancelled' : ''}`}>
               <div className="run-result-head">
-                <div className="run-result-title">{isSuccess ? 'Created event summary' : 'Run outcome'}</div>
+                <div className="run-result-title">{isSuccess ? (isPatch ? 'Patched event summary' : 'Created event summary') : 'Run outcome'}</div>
                 <div className="run-result-sub">
                   {isCancelled
-                    ? 'Creation was stopped. Any partially created event resources remain in ClickBid.'
+                    ? (isPatch ? 'Patch was stopped. Any already-applied changes remain on the target event.' : 'Creation was stopped. Any partially created event resources remain in ClickBid.')
                     : isKeywordConflict
                       ? `The keyword "${recipe.event.slug}" is already taken in this ClickBid environment. Close this modal, change the Event keyword in Event Details, and run Create again.`
                       : isError
@@ -329,7 +362,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
               <div className="run-result-grid">
                 <div className="run-result-card">
                   <label>Status</label>
-                  <div>{isCancelled ? 'Cancelled' : isError ? 'Failed' : verificationError ? 'Created with verification warning' : 'Created and verified'}</div>
+                  <div>{isCancelled ? 'Cancelled' : isError ? 'Failed' : isPatch ? 'Patch applied' : verificationError ? 'Created with verification warning' : 'Created and verified'}</div>
                 </div>
                 <div className="run-result-card">
                   <label>Environment</label>
@@ -337,7 +370,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
                 </div>
                 <div className="run-result-card">
                   <label>Keyword</label>
-                  <div>{recipe.event.slug}</div>
+                  <div>{effectiveSlug}</div>
                 </div>
                 <div className="run-result-card">
                   <div className="run-card-head">
@@ -386,16 +419,20 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
                   <div>{result?.publicUrl || 'Unavailable'}</div>
                 </div>
                 <div className="run-result-card">
-                  <label>Bidders</label>
-                  <div>{recipe.bidders.count}</div>
+                  <label>{isPatch ? 'Bidders added' : 'Bidders'}</label>
+                  <div>{isPatch ? (result?.biddersAdded ?? 0) : recipe.bidders.count}</div>
                 </div>
                 <div className="run-result-card">
-                  <label>Items</label>
-                  <div>{recipe.items.count}</div>
+                  <label>{isPatch ? 'Items added' : 'Items'}</label>
+                  <div>{isPatch ? (result?.itemsAdded ?? 0) : recipe.items.count}</div>
                 </div>
                 <div className="run-result-card run-result-card-wide">
-                  <label>Verification</label>
-                  <div>{isCancelled ? 'Stopped before completion.' : isError ? error : verificationError || 'Counts verified by the creation engine.'}</div>
+                  <label>{isPatch ? 'Sections applied' : 'Verification'}</label>
+                  <div>
+                    {isPatch
+                      ? (isCancelled ? 'Stopped before completion.' : isError ? error : (result?.sectionsApplied || []).join(', ') || 'None')
+                      : (isCancelled ? 'Stopped before completion.' : isError ? error : verificationError || 'Counts verified by the creation engine.')}
+                  </div>
                 </div>
               </div>
             </div>
@@ -419,7 +456,7 @@ export function RunModal({ config, recipe, onClose, onCreated, onCreateAnother }
               <button className="btn btn-outline" onClick={copyDebugReport} title="Copy a full debug report (UI log + proxy log) to send for troubleshooting">
                 <i className="fa-solid fa-bug"></i> {reportState === 'copied' ? 'Copied' : 'Copy debug report'}
               </button>
-              {isSuccess && onCreateAnother && (
+              {isSuccess && !isPatch && onCreateAnother && (
                 <button className="btn btn-lime" onClick={onCreateAnother} title="Close and roll a fresh random event name and keyword">
                   <i className="fa-solid fa-dice"></i> Create another
                 </button>

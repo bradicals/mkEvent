@@ -75,7 +75,52 @@ function applyQuickStart(setCfg, preset) {
   }));
 }
 
-const WIZARD_API = { STEPS, stepReady, canCreateEvent, readyCount, QUICK_START, applyQuickStart };
+const PATCH_SECTIONS = ['basics', 'auctionSettings', 'bidders', 'items', 'ticketPages', 'postCreateActivity'];
+
+const STEP_TO_PATCH_SECTION = {
+  basics: 'basics',
+  bidders: 'bidders',
+  items: 'items',
+  auction: 'auctionSettings',
+  tickets: 'ticketPages',
+  activity: 'postCreateActivity',
+};
+
+const DEFAULT_PATCH_SECTIONS = {
+  basics: false,
+  auctionSettings: false,
+  bidders: false,
+  items: false,
+  ticketPages: false,
+  postCreateActivity: false,
+};
+
+function selectedPatchCount(patchSections) {
+  return PATCH_SECTIONS.reduce((count, key) => count + (patchSections?.[key] ? 1 : 0), 0);
+}
+
+function canPatchEvent(cfg, targetEvent, patchSections) {
+  return Boolean(
+    connectReady(cfg)
+    && targetEvent?.id
+    && targetEvent?.slug
+    && selectedPatchCount(patchSections) > 0,
+  );
+}
+
+const WIZARD_API = {
+  STEPS,
+  PATCH_SECTIONS,
+  STEP_TO_PATCH_SECTION,
+  DEFAULT_PATCH_SECTIONS,
+  stepReady,
+  canCreateEvent,
+  canPatchEvent,
+  selectedPatchCount,
+  readyCount,
+  QUICK_START,
+  applyQuickStart,
+};
 // ponytail: dual CJS/browser export — Vite bundles this file as a plain ES
 // module (no CJS interop for local source files), so a bare `module.exports`
 // throws `ReferenceError: module is not defined` at runtime in the renderer.

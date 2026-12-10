@@ -85,3 +85,20 @@ test('applyQuickStart merges counts into bulk shapes', () => {
   assert.equal(cfg.items.bulk.startNum, 1);
   assert.equal(cfg.items.bulk.namePrefix, 'QA Item');
 });
+
+test('canPatchEvent requires connection, target event, and at least one selected section', () => {
+  const cfg = baseCfg();
+  const target = { id: '501', slug: 'gala26', name: 'Spring Gala' };
+  const none = { ...wizard.DEFAULT_PATCH_SECTIONS };
+  const one = { ...wizard.DEFAULT_PATCH_SECTIONS, auctionSettings: true };
+
+  assert.equal(wizard.selectedPatchCount(none), 0);
+  assert.equal(wizard.selectedPatchCount(one), 1);
+  assert.equal(wizard.canPatchEvent(cfg, target, one), false);
+
+  cfg.api.organizationId = 'org1';
+  cfg.api.orgToken = 'tok';
+  assert.equal(wizard.canPatchEvent(cfg, null, one), false);
+  assert.equal(wizard.canPatchEvent(cfg, target, none), false);
+  assert.equal(wizard.canPatchEvent(cfg, target, one), true);
+});

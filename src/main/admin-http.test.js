@@ -16,6 +16,8 @@ const {
   assertAllowed,
   requestLoginAsBidderToken,
   httpCreateEvent,
+  httpArchiveEvent,
+  httpDeleteEvent,
   httpApplyEventSetup,
   httpApplyAuctionSettings,
   httpApplyTicketPages,
@@ -1590,4 +1592,146 @@ test('httpApplyPostCreateActivity emits onProgress updates and respects AbortSig
     }, { fetchImpl, allowlist: new Set(['cbodev2.com']), signal: controller.signal }),
     (err) => Boolean(err && (err.cancelled || err.name === 'AbortError')),
   );
+});
+
+test('httpApplyAuctionSettings deduplicates customPaymentTypes and applies tax, FMV, and checkout overrides', async () => {
+  const postedConfig = [];
+  const postedTaxes = [];
+  const postedFeatures = [];
+  const postedCustomTypes = [];
+
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/admin/event.php')) return res({ status: 302, location: '/admin/welcome.php' });
+    if (url.includes('/admin/auction_settings.php')) {
+      return res({
+        status: 200,
+        body: `
+          <html>
+            <meta name="csrf-token" content="tok-1">
+            <form id="auction-settings-form">
+              <input name="slug" value="qaev">
+              <select name="max_bidding"><option value="1" selected>Yes</option><option value="0">No</option></select>
+              <select name="mobile_checkout"><option value="0" selected>No</option><option value="1">Yes</option></select>
+              <select name="quantity_charge_immediately"><option value="0" selected>No</option><option value="1">Yes</option></select>
+              <select name="auto_assign_bidder_number"><option value="0" selected>No</option><option value="1">Yes</option></select>
+              <select name="require_bidder_number_at_checkin"><option value="1" selected>Yes</option><option value="0">No</option></select>
+              <input name="state_sales_tax" value="0">
+              <select name="tax_calculation_id"><option value="1" selected>FMV</option><option value="2">Full</option><option value="3">PST</option></select>
+              <select name="show_fmv_preview"><option value="0" selected>No</option><option value="1">Yes</option></select>
+              <select name="show_fmv_browse"><option value="0" selected>No</option><option value="1">Yes</option></select>
+              <select name="show_fmv_receipt"><option value="1" selected>Yes</option><option value="0">No</option></select>
+            </form>
+            <div class="row custom-payment-type-row" data-id="71"><input name="custom-payment-type" value="Venmo"></div>
+          </html>
+        `,
+      });
+    }
+    if (url.endsWith('/ajax/v3/post_user_config.php')) {
+      postedConfig.push(Object.fromEntries(new URLSearchParams(opts.body)));
+      return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    }
+    if (url.endsWith('/ajax/post_user_taxes.php')) {
+      postedTaxes.push(Object.fromEntries(new URLSearchParams(opts.body)));
+      return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    }
+    if (url.endsWith('/ajax/post_user_features.php')) {
+      postedFeatures.push(Object.fromEntries(new URLSearchParams(opts.body)));
+      return res({ status: 200, body: JSON.stringify({ resultCode: '001' }) });
+    }
+    if (url.endsWith('/app/public/admin/qaev/custom-payment-types')) {
+      const body = JSON.parse(opts.body);
+      postedCustomTypes.push(body.name);
+      return res({ status: 200, body: JSON.stringify({ success: true, custom_payment_type: { id: 72, name: body.name } }) });
+    }
+    return res({ status: 404 });
+  });
+
+  const session = await adminLogin({
+    fetchImpl, baseUrl: 'https://cbodev2.com', organizationId: '1',
+    adminEmail: 'a', adminPassword: 'p', allowlist: new Set(['cbodev2.com']),
+  });
+  const entry = { session, activeEventId: '99' };
+  const result = await httpApplyAuctionSettings(entry, '99', 'qaev', {
+    enabled: true,
+    useExistingMerchantAccount: false,
+    maxBidding: true,
+    mobileCheckout: true,
+    chargeQuantityImmediately: true,
+    autoAssignBidderNumber: true,
+    requireBidderNumberAtCheckin: false,
+    salesTaxPercent: '6.5',
+    taxCalculationId: '2',
+    showFmvPreview: true,
+    showFmvBrowse: null,
+    showFmvReceipt: false,
+    customPaymentTypes: ['venmo', 'Zelle', 'ZELLE'],
+  });
+
+  assert.equal(postedConfig.length, 1);
+  assert.equal(postedConfig[0].mobile_checkout, '1');
+  assert.equal(postedConfig[0].quantity_charge_immediately, '1');
+  assert.equal(postedConfig[0].auto_assign_bidder_number, '1');
+  assert.equal(postedConfig[0].require_bidder_number_at_checkin, '0');
+
+  assert.equal(postedTaxes.length, 1);
+  assert.equal(postedTaxes[0].slug, 'qaev');
+  assert.equal(postedTaxes[0].state_sales_tax, '6.5');
+  assert.equal(postedTaxes[0].tax_calculation_id, '2');
+
+  assert.equal(postedFeatures.length, 1);
+  assert.equal(postedFeatures[0].slug, 'qaev');
+  assert.equal(postedFeatures[0].show_fmv_preview, '1');
+  assert.equal(postedFeatures[0].show_fmv_browse, '0', 'null showFmvBrowse should remain unchanged');
+  assert.equal(postedFeatures[0].show_fmv_receipt, '0');
+
+  assert.deepEqual(postedCustomTypes, ['Zelle'], 'should skip existing Venmo and dedupe case-insensitive Zelle');
+  assert.ok(result.skipped.some((s) => s.setting === 'customPaymentTypes' && s.reason === 'already exists' && s.name === 'Venmo'));
+  assert.equal(entry.customPaymentTypesByEvent.get('99').get('venmo').id, '71');
+  assert.equal(entry.customPaymentTypesByEvent.get('99').get('zelle').id, '72');
+});
+
+test('httpArchiveEvent and httpDeleteEvent call organization/events.php and surface ClickBid errors', async () => {
+  const seen = [];
+  const fetchImpl = loginScript(async (url, opts = {}) => {
+    if (url.endsWith('/ajax/admin/organization/events.php')) {
+      const form = Object.fromEntries(new URLSearchParams(opts.body));
+      seen.push(form);
+      if (form.action === 'archive-event') {
+        return res({ status: 200, body: JSON.stringify({ success: true, message: 'Event has been archived', canCreateEvents: true }) });
+      }
+      if (form.action === 'delete-event' && form.eventId === '77') {
+        return res({ status: 200, body: JSON.stringify({ success: false, message: 'Event has bids and cannot be deleted' }) });
+      }
+      if (form.action === 'delete-event') {
+        return res({ status: 200, body: JSON.stringify({ success: true, message: 'Event has been deleted', canCreateEvents: true }) });
+      }
+    }
+    return res({ status: 404 });
+  });
+
+  const baseOpts = { fetchImpl, allowlist: new Set(['cbodev2.com']) };
+  const archived = await httpArchiveEvent({
+    baseUrl: 'https://cbodev2.com', organizationId: '1', adminEmail: 'a', adminPassword: 'p', eventId: '55',
+  }, baseOpts);
+  assert.equal(archived.ok, true);
+  assert.equal(archived.action, 'archive-event');
+
+  const deleted = await httpDeleteEvent({
+    baseUrl: 'https://cbodev2.com', organizationId: '1', adminEmail: 'a', adminPassword: 'p', eventId: '56',
+  }, baseOpts);
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.action, 'delete-event');
+
+  await assert.rejects(
+    () => httpDeleteEvent({
+      baseUrl: 'https://cbodev2.com', organizationId: '1', adminEmail: 'a', adminPassword: 'p', eventId: '77',
+    }, baseOpts),
+    /Event has bids and cannot be deleted/,
+  );
+
+  assert.deepEqual(seen, [
+    { action: 'archive-event', eventId: '55' },
+    { action: 'delete-event', eventId: '56' },
+    { action: 'delete-event', eventId: '77' },
+  ]);
 });

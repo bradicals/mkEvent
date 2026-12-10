@@ -11,6 +11,7 @@ import {
   ItemsBody,
   PostCreateActivityBody,
   SettingsBody,
+  Switch,
   TicketPagesBody,
 } from './sections.jsx';
 import { RunModal } from './create-runner.jsx';
@@ -276,14 +277,31 @@ function hostLabelFromUrl(baseUrl) {
   }
 }
 
-function AppTop({ cfg, recentCount, onOpenHistory, onOpenSettings }) {
+function AppTop({ cfg, orgName, mode, onSwitchMode, recentCount, onOpenHistory, onOpenSettings }) {
   const apiConnected = Boolean(cfg.api.orgToken && cfg.api.organizationId);
+  const orgBadge = orgName ? `${orgName} (#${cfg.api.organizationId})` : `org ${cfg.api.organizationId}`;
   return (
     <div className="app-top">
       <div className="app-top-logo">
         <img src={clickbidMarkUrl} alt="ClickBid" />
         <span className="divider"></span>
         <span className="product">mkEvent <span>· QA event creator · v{__APP_VERSION__}</span></span>
+      </div>
+      <div className="mode-switch" role="group" aria-label="Workspace mode">
+        <button
+          type="button"
+          className={`mode-switch-btn ${mode === 'create' ? 'is-active' : ''}`}
+          onClick={() => onSwitchMode('create')}
+        >
+          <i className="fa-solid fa-plus" /> Create
+        </button>
+        <button
+          type="button"
+          className={`mode-switch-btn ${mode === 'patch' ? 'is-active' : ''}`}
+          onClick={() => onSwitchMode('patch')}
+        >
+          <i className="fa-solid fa-wrench" /> Edit / Patch
+        </button>
       </div>
       <div className="app-top-right">
         <button
@@ -293,7 +311,7 @@ function AppTop({ cfg, recentCount, onOpenHistory, onOpenSettings }) {
           title="Open connection settings (Ctrl+,)"
         >
           <span className="dot"></span>
-          {apiConnected ? `${cfg.api.env} API ready` : 'API settings needed'}
+          {apiConnected ? `${cfg.api.env} · ${orgBadge}` : 'API settings needed'}
         </button>
         <button
           type="button"
@@ -420,22 +438,37 @@ function PresetNameModal({ initialName, onSave, onCancel }) {
   );
 }
 
-function StepRail({ cfg, slugCheck, step, onJump }) {
-  const ready = WIZARD.readyCount(cfg, slugCheck);
-  const pct = (ready / WIZARD.STEPS.length) * 100;
+function StepRail({ cfg, mode, targetEvent, patchSections, slugCheck, step, onJump }) {
+  const isPatch = mode === 'patch';
+  const ready = isPatch
+    ? (Boolean(cfg.api?.organizationId && cfg.api?.orgToken && targetEvent?.id) ? 1 : 0) + WIZARD.selectedPatchCount(patchSections)
+    : WIZARD.readyCount(cfg, slugCheck);
+  const totalCount = isPatch ? WIZARD.PATCH_SECTIONS.length + 1 : WIZARD.STEPS.length;
+  const pct = isPatch
+    ? (WIZARD.canPatchEvent(cfg, targetEvent, patchSections) ? 100 : (targetEvent?.id ? 50 : 10))
+    : (ready / WIZARD.STEPS.length) * 100;
   return (
     <aside className="wiz-rail">
       <div className="wiz-rail-head">
-        <div className="wiz-eyebrow">Progress</div>
-        <div className="wiz-progress" role="progressbar" aria-valuemin={0} aria-valuemax={WIZARD.STEPS.length} aria-valuenow={ready}>
-          <div className={`bar ${ready === WIZARD.STEPS.length ? 'is-complete' : ''}`} style={{ width: `${pct}%` }} />
+        <div className="wiz-eyebrow">{isPatch ? 'Patch scope' : 'Progress'}</div>
+        <div className="wiz-progress" role="progressbar" aria-valuemin={0} aria-valuemax={totalCount} aria-valuenow={ready}>
+          <div className={`bar ${(isPatch ? WIZARD.canPatchEvent(cfg, targetEvent, patchSections) : ready === WIZARD.STEPS.length) ? 'is-complete' : ''}`} style={{ width: `${pct}%` }} />
         </div>
-        <div className="wiz-progress-label">{ready} of {WIZARD.STEPS.length} steps ready</div>
+        <div className="wiz-progress-label">
+          {isPatch
+            ? `${targetEvent?.id ? `#${targetEvent.id}` : 'Pick event'} · ${WIZARD.selectedPatchCount(patchSections)} section${WIZARD.selectedPatchCount(patchSections) === 1 ? '' : 's'} selected`
+            : `${ready} of ${WIZARD.STEPS.length} steps ready`}
+        </div>
       </div>
       <nav className="wiz-rail-items">
         {WIZARD.STEPS.map((s, i) => {
           const active = i === step;
-          const complete = !active && WIZARD.stepReady(cfg, s.id, slugCheck);
+          const patchKey = WIZARD.STEP_TO_PATCH_SECTION[s.id];
+          const includedInPatch = isPatch && patchKey && Boolean(patchSections?.[patchKey]);
+          const complete = isPatch
+            ? !active && (s.id === 'connect' ? Boolean(cfg.api?.organizationId && cfg.api?.orgToken && targetEvent?.id) : includedInPatch)
+            : !active && WIZARD.stepReady(cfg, s.id, slugCheck);
+          const label = isPatch && s.id === 'review' ? 'Review & patch' : s.title;
           return (
             <button
               key={s.id}
@@ -444,7 +477,8 @@ function StepRail({ cfg, slugCheck, step, onJump }) {
               onClick={() => onJump(i)}
             >
               <span className="circle">{complete ? <i className="fa-solid fa-check" /> : s.num}</span>
-              <span className="label">{s.title}</span>
+              <span className="label">{label}</span>
+              {includedInPatch && <span className="patch-dot" title="Included in patch" />}
             </button>
           );
         })}
@@ -453,22 +487,30 @@ function StepRail({ cfg, slugCheck, step, onJump }) {
   );
 }
 
-function StepCard({ step, children }) {
+function StepCard({ step, mode, children }) {
+  const isPatch = mode === 'patch';
+  const title = isPatch && step.id === 'review' ? 'Review & apply patch' : step.title;
+  const subtitle = isPatch && step.id === 'connect'
+    ? 'Select a non-prod environment, organization, and existing target event to patch.'
+    : isPatch && step.id === 'review'
+      ? 'Confirm which sections will be applied to the target event.'
+      : step.subtitle;
   return (
     <div className="wiz-main">
       <div className="wiz-head">
         <div className="wiz-step-eyebrow">Step {step.num} of {WIZARD.STEPS.length}</div>
-        <h1 className="wiz-title">{step.title}</h1>
-        <p className="wiz-sub">{step.subtitle}</p>
+        <h1 className="wiz-title">{title}</h1>
+        <p className="wiz-sub">{subtitle}</p>
       </div>
       <div className="wiz-card">{children}</div>
     </div>
   );
 }
 
-function WizardFooter({ step, canCreate, onBack, onNext, onSkip, onCreate }) {
+function WizardFooter({ step, mode, canSubmit, onBack, onNext, onSkip, onSubmit }) {
   const isFirst = step === 0;
   const isReview = step === WIZARD.STEPS.length - 1;
+  const isPatch = mode === 'patch';
   return (
     <div className="wiz-foot">
       <button className="btn btn-outline" disabled={isFirst} onClick={onBack}>
@@ -477,12 +519,161 @@ function WizardFooter({ step, canCreate, onBack, onNext, onSkip, onCreate }) {
       <div className="grow" />
       {!isReview && <button className="btn btn-ghost" onClick={onSkip}>Skip to review</button>}
       {isReview ? (
-        <button className="btn btn-lime btn-lg" disabled={!canCreate} onClick={onCreate}
-          title={canCreate ? 'Create event' : 'Complete Connect and Event basics first.'}>
-          <i className="fa-solid fa-rocket" /> Create event
+        <button className="btn btn-lime btn-lg" disabled={!canSubmit} onClick={onSubmit}
+          title={canSubmit
+            ? (isPatch ? 'Apply patch to target event' : 'Create event')
+            : (isPatch ? 'Select a target event and at least one patch section first.' : 'Complete Connect and Event basics first.')}>
+          <i className={`fa-solid ${isPatch ? 'fa-wrench' : 'fa-rocket'}`} /> {isPatch ? 'Apply patch' : 'Create event'}
         </button>
       ) : (
         <button className="btn btn-primary" onClick={onNext}>Continue <i className="fa-solid fa-arrow-right" /></button>
+      )}
+    </div>
+  );
+}
+
+function OrgEventPicker({
+  cfg,
+  orgName,
+  orgEvents,
+  targetEvent,
+  onRefresh,
+  onSelectEvent,
+  onArchiveEvent,
+  onDeleteEvent,
+  eventActionState,
+  loadingDetail,
+}) {
+  const [query, setQuery] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const canLoad = Boolean(cfg.api.organizationId && cfg.api.orgToken);
+  const busyAction = Boolean(eventActionState?.busy);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (orgEvents.items || []).filter((evt) => {
+      if (!showArchived && evt.isArchived) return false;
+      if (!q) return true;
+      return String(evt.name || '').toLowerCase().includes(q)
+        || String(evt.slug || '').toLowerCase().includes(q)
+        || String(evt.id || '').includes(q);
+    });
+  }, [orgEvents.items, query, showArchived]);
+
+  const adminUrl = targetEvent?.slug ? EVENT_MODEL.buildAdminEventUrl(cfg.api.baseUrl, targetEvent.slug) : '';
+  const publicUrl = targetEvent?.slug ? EVENT_MODEL.buildPublicEventUrl(cfg.api.baseUrl, targetEvent.slug) : '';
+  const orgHeading = orgName
+    ? `${orgName} (#${cfg.api.organizationId || '—'})`
+    : `org ${cfg.api.organizationId || '—'}`;
+
+  return (
+    <div className="event-picker">
+      <div className="event-picker-head">
+        <div className="event-picker-title">
+          <i className="fa-solid fa-magnifying-glass" />
+          Target Event ({cfg.api.env} · {orgHeading})
+        </div>
+        <div className="event-picker-controls">
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
+            <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+            Show archived
+          </label>
+          <button type="button" className="btn btn-outline btn-sm" disabled={!canLoad || orgEvents.loading} onClick={onRefresh}>
+            <i className={`fa-solid ${orgEvents.loading ? 'fa-spinner fa-spin' : 'fa-rotate'}`} /> {orgEvents.loading ? 'Loading…' : 'Refresh events'}
+          </button>
+        </div>
+      </div>
+
+      {targetEvent?.id && (
+        <div className="event-picker-selected-bar">
+          <div>
+            <strong>Selected:</strong> {targetEvent.name || targetEvent.slug} (<code>{targetEvent.slug}</code> · #{targetEvent.id})
+            {targetEvent.isArchived && <span style={{ marginLeft: 6 }}>(archived)</span>}
+            {loadingDetail && <span style={{ marginLeft: 8 }}><i className="fa-solid fa-spinner fa-spin" /> Loading details…</span>}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {adminUrl && (
+              <a className="btn btn-outline btn-sm" href={adminUrl} target="_blank" rel="noreferrer">
+                <i className="fa-solid fa-arrow-up-right-from-square" /> Admin
+              </a>
+            )}
+            {publicUrl && (
+              <a className="btn btn-outline btn-sm" href={publicUrl} target="_blank" rel="noreferrer">
+                <i className="fa-solid fa-globe" /> Public
+              </a>
+            )}
+            {!targetEvent.isArchived && (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={busyAction}
+                onClick={() => onArchiveEvent?.(targetEvent)}
+                title="Archive this event in ClickBid to free an active event slot"
+              >
+                <i className={`fa-solid ${eventActionState?.busy === 'archive' ? 'fa-spinner fa-spin' : 'fa-box-archive'}`} /> Archive
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-danger-outline btn-sm"
+              disabled={busyAction}
+              onClick={() => onDeleteEvent?.(targetEvent)}
+              title="Permanently delete this event (blocked by ClickBid if it has bids)"
+            >
+              <i className={`fa-solid ${eventActionState?.busy === 'delete' ? 'fa-spinner fa-spin' : 'fa-trash-can'}`} /> Delete
+            </button>
+          </div>
+        </div>
+      )}
+
+      {eventActionState?.message && (
+        <div className="help" style={{ color: eventActionState.kind === 'error' ? 'var(--err-fg)' : 'var(--ok-fg)', fontWeight: 600 }}>
+          {eventActionState.message}
+        </div>
+      )}
+
+      <input
+        type="text"
+        className="event-picker-search"
+        placeholder="Filter org events by name, keyword, or ID…"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        disabled={!canLoad}
+      />
+
+      {!canLoad ? (
+        <div className="help">Configure organization ID and org token below (or in Settings) to browse existing non-prod events.</div>
+      ) : orgEvents.error ? (
+        <div className="help" style={{ color: 'var(--err-fg)' }}>{orgEvents.error}</div>
+      ) : orgEvents.loading && filtered.length === 0 ? (
+        <div className="help"><i className="fa-solid fa-spinner fa-spin" /> Fetching events from {cfg.api.env}…</div>
+      ) : filtered.length === 0 ? (
+        <div className="help">No matching events found in org {cfg.api.organizationId}.</div>
+      ) : (
+        <div className="event-picker-list">
+          {filtered.map((evt) => {
+            const isSelected = targetEvent?.id === evt.id;
+            return (
+              <button
+                key={evt.id}
+                type="button"
+                className={`event-picker-item ${isSelected ? 'is-selected' : ''}`}
+                onClick={() => onSelectEvent(evt)}
+              >
+                <div className="event-picker-item-main">
+                  <strong>{evt.name || evt.slug}</strong>
+                  <div className="event-picker-item-meta">
+                    <code>{evt.slug}</code>
+                    <span>ID {evt.id}</span>
+                    {evt.startDate && <span>{evt.startDate}{evt.endDate ? ` → ${evt.endDate}` : ''}</span>}
+                    {evt.isArchived && <span>(archived)</span>}
+                  </div>
+                </div>
+                {isSelected && <i className="fa-solid fa-circle-check" style={{ color: 'var(--ok-fg)' }} />}
+              </button>
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -492,36 +683,79 @@ function cloneData(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function ConnectStep({ cfg, set, switchEnv, onQuickStart, activeQuickStart, onTest, testState, testError }) {
+function ConnectStep({
+  cfg,
+  orgName,
+  mode,
+  set,
+  switchEnv,
+  onLoadProfile,
+  onOpenSettings,
+  onQuickStart,
+  activeQuickStart,
+  onTest,
+  testState,
+  testError,
+  orgEvents,
+  targetEvent,
+  onRefreshOrgEvents,
+  onSelectTargetEvent,
+  onArchiveTargetEvent,
+  onDeleteTargetEvent,
+  eventActionState,
+  loadingEventDetail,
+}) {
   const testLabel = { idle: 'Test connection', testing: 'Testing…', ok: 'Connected', fail: 'Failed' }[testState] || 'Test connection';
   const canTest = Boolean(cfg.api.organizationId && cfg.api.orgToken) && testState !== 'testing';
   const activePreset = WIZARD.QUICK_START.find((p) => p.id === activeQuickStart);
   return (
     <>
-      <div className="quick-start">
-        <div className="quick-start-eyebrow">Quick start — prefill a recipe</div>
-        <div className="quick-start-chips">
-          {WIZARD.QUICK_START.map((p) => (
-            <button key={p.id} type="button" className={`quick-chip ${activeQuickStart === p.id ? 'is-active' : ''}`} onClick={() => onQuickStart(p)}>
-              <span className="qc-icon"><i className={`fa-solid ${p.icon}`} /></span>
-              <span className="qc-text"><strong>{p.name}</strong><small>{p.blurb}</small></span>
-            </button>
-          ))}
-        </div>
-        {activePreset && (
-          <div className="quick-start-note">
-            <i className="fa-solid fa-circle-check" /> Applied <strong>{activePreset.name}</strong> — {activePreset.id === 'stocked'
-              ? 'bidders, items, auction settings, ticket pages, and post-create activity are prefilled. Review the steps to tweak.'
-              : 'bidder and item counts are prefilled. Review or tweak them on the Bidders and Items steps.'}
+      {mode === 'patch' ? (
+        <OrgEventPicker
+          cfg={cfg}
+          orgName={orgName}
+          orgEvents={orgEvents}
+          targetEvent={targetEvent}
+          onRefresh={onRefreshOrgEvents}
+          onSelectEvent={onSelectTargetEvent}
+          onArchiveEvent={onArchiveTargetEvent}
+          onDeleteEvent={onDeleteTargetEvent}
+          eventActionState={eventActionState}
+          loadingDetail={loadingEventDetail}
+        />
+      ) : (
+        <div className="quick-start">
+          <div className="quick-start-eyebrow">Quick start — prefill a recipe</div>
+          <div className="quick-start-chips">
+            {WIZARD.QUICK_START.map((p) => (
+              <button key={p.id} type="button" className={`quick-chip ${activeQuickStart === p.id ? 'is-active' : ''}`} onClick={() => onQuickStart(p)}>
+                <span className="qc-icon"><i className={`fa-solid ${p.icon}`} /></span>
+                <span className="qc-text"><strong>{p.name}</strong><small>{p.blurb}</small></span>
+              </button>
+            ))}
           </div>
-        )}
-      </div>
-      <EnvironmentBody data={cfg.api} set={set('api')} onSwitchEnv={switchEnv} />
+          {activePreset && (
+            <div className="quick-start-note">
+              <i className="fa-solid fa-circle-check" /> Applied <strong>{activePreset.name}</strong> — {activePreset.id === 'stocked'
+                ? 'bidders, items, auction settings, ticket pages, and post-create activity are prefilled. Review the steps to tweak.'
+                : 'bidder and item counts are prefilled. Review or tweak them on the Bidders and Items steps.'}
+            </div>
+          )}
+        </div>
+      )}
+      <EnvironmentBody
+        data={cfg.api}
+        set={set('api')}
+        onSwitchEnv={switchEnv}
+        onLoadProfile={onLoadProfile}
+        orgName={orgName}
+        onOpenSettings={onOpenSettings}
+      />
       <div className="test-panel">
         <span className={`test-dot ${testState}`} />
         <div className="test-text">
           <strong>Connection</strong>
-          <small>{testState === 'ok' ? 'API responded successfully.' : testState === 'fail' ? (testError || 'Could not reach the API.') : 'Verify the org token before creating an event.'}</small>
+          <small>{testState === 'ok' ? 'API responded successfully.' : testState === 'fail' ? (testError || 'Could not reach the API.') : (mode === 'patch' ? 'Verify the org token before patching an event.' : 'Verify the org token before creating an event.')}</small>
         </div>
         <button className="btn btn-outline" disabled={!canTest} onClick={onTest}>
           {testState === 'testing' ? <i className="fa-solid fa-spinner fa-spin" /> : <i className="fa-solid fa-plug-circle-check" />} {testLabel}
@@ -566,12 +800,70 @@ function summarizePostCreateRow(pca) {
   return parts.length ? parts.join(' · ') : 'Enabled (no activity counts)';
 }
 
-function ReviewStep({ summary, cfg, onJumpStep }) {
+function ReviewStep({ summary, cfg, orgName, mode, targetEvent, patchSections, onTogglePatchSection, onJumpStep }) {
+  const isPatch = mode === 'patch';
   const hostLabel = hostLabelFromUrl(cfg.api.baseUrl);
-  const slugPreview = `${hostLabel}/${cfg.basics.slug || '—'}`;
+  const effectiveSlug = isPatch ? (patchSections?.basics ? cfg.basics.slug : targetEvent?.slug) : cfg.basics.slug;
+  const effectiveName = isPatch ? (patchSections?.basics ? cfg.basics.name : targetEvent?.name) : summary.eventName;
+  const slugPreview = `${hostLabel}/${effectiveSlug || '—'}`;
   const stepIndexById = (id) => WIZARD.STEPS.findIndex((s) => s.id === id);
+  const envSafe = Object.hasOwn(EVENT_MODEL.ENVIRONMENTS, cfg.api.env);
+
+  if (isPatch) {
+    const patchRows = [
+      ['basics', 'basics', 'fa-signature', 'Event basics', `${cfg.basics.name || '—'} · ${cfg.basics.startDate || 'no dates'}`],
+      ['auction', 'auctionSettings', 'fa-sliders', 'Auction settings', summarizeAuctionSettingsRow({ ...cfg.auctionSettings, enabled: true })],
+      ['bidders', 'bidders', 'fa-users', 'Add bidders', `+${summary.bidderCount} bidder${summary.bidderCount === 1 ? '' : 's'}`],
+      ['items', 'items', 'fa-gavel', 'Add items', `+${summary.itemCount} (${summary.itemBreakdown.silent}S · ${summary.itemBreakdown.live}L · ${summary.itemBreakdown.donation}D · ${summary.itemBreakdown.quantity}Q)`],
+      ['tickets', 'ticketPages', 'fa-ticket', 'Add ticket pages', `${summary.ticketPages.pageCount || cfg.ticketPages?.pages?.length || 0} page(s)`],
+      ['activity', 'postCreateActivity', 'fa-bolt', 'Run event activity', summarizePostCreateRow({ ...cfg.postCreateActivity, enabled: true })],
+    ];
+    return (
+      <div className="review">
+        <div className="review-hero">
+          <div className="review-hero-mark"><i className="fa-solid fa-wrench" /></div>
+          <div className="review-hero-text">
+            <strong>{targetEvent?.id ? `${effectiveName || targetEvent.slug} (#${targetEvent.id})` : 'No target event selected'}</strong>
+            <span>{targetEvent?.id ? slugPreview : 'Select an existing event on Step 1 (Connect).'}</span>
+          </div>
+          <span className={`review-env ${envSafe ? 'ok' : 'warn'}`}>{cfg.api.env}</span>
+        </div>
+        <div className="review-rows">
+          {patchRows.map(([stepId, sectionKey, icon, label, value]) => {
+            const on = Boolean(patchSections?.[sectionKey]);
+            const targetIdx = stepIndexById(stepId);
+            return (
+              <div className="review-row" key={sectionKey}>
+                <span className="rr-icon"><i className={`fa-solid ${icon}`} /></span>
+                <span className="rr-label">{label}</span>
+                <span className="rr-value" style={{ opacity: on ? 1 : 0.5 }}>{on ? value : 'Skipped'}</span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    className={`patch-pill ${on ? 'is-on' : ''}`}
+                    onClick={() => onTogglePatchSection?.(sectionKey)}
+                    title={on ? `Exclude ${label}` : `Include ${label}`}
+                  >
+                    {on ? 'Apply' : 'Skip'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => targetIdx >= 0 && onJumpStep?.(targetIdx)}
+                  >
+                    Edit <i className="fa-solid fa-chevron-right" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
   const rows = [
-    ['connect', 'fa-server', 'Environment', `${cfg.api.env} · org ${cfg.api.organizationId || '—'}`],
+    ['connect', 'fa-server', 'Environment', `${cfg.api.env} · ${orgName ? `${orgName} (#${cfg.api.organizationId || '—'})` : `org ${cfg.api.organizationId || '—'}`}`],
     ['basics', 'fa-signature', 'Event', summary.eventName || 'Untitled event'],
     ['basics', 'fa-link', 'Keyword', slugPreview],
     ['basics', 'fa-calendar', 'Schedule', cfg.basics.startDate ? `${cfg.basics.startDate} ${cfg.basics.startTime || ''}`.trim() : 'Dates not set'],
@@ -582,7 +874,6 @@ function ReviewStep({ summary, cfg, onJumpStep }) {
     ['tickets', 'fa-ticket', 'Ticket pages', summary.ticketPages.enabled ? `${summary.ticketPages.pageCount} page${summary.ticketPages.pageCount === 1 ? '' : 's'}` : 'Off'],
     ['activity', 'fa-bolt', 'Post-create activity', summarizePostCreateRow(cfg.postCreateActivity)],
   ];
-  const envSafe = Object.hasOwn(EVENT_MODEL.ENVIRONMENTS, cfg.api.env);
   return (
     <div className="review">
       <div className="review-hero">
@@ -739,6 +1030,13 @@ function RecentEventsDrawer({ items, onClose, onClear }) {
 
 function App() {
   const [cfg, set, setCfg, switchEnv, saveApiProfile, loadApiProfile, deleteApiProfile] = useConfig();
+  const [mode, setMode] = useState('create');
+  const [targetEvent, setTargetEvent] = useState(null);
+  const [orgEvents, setOrgEvents] = useState({ loading: false, error: '', items: [], loadedKey: '' });
+  const [detectedOrgName, setDetectedOrgName] = useState('');
+  const [eventActionState, setEventActionState] = useState({ busy: '', kind: '', message: '' });
+  const [loadingEventDetail, setLoadingEventDetail] = useState(false);
+  const [patchSections, setPatchSections] = useState(() => ({ ...WIZARD.DEFAULT_PATCH_SECTIONS }));
   const [savedPresets, setSavedPresets] = useState(loadPresetLibrary);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [presetNameDraft, setPresetNameDraft] = useState(null);
@@ -800,7 +1098,125 @@ function App() {
     [cfg.api.env, cfg.api.organizationId, cfg.api.orgToken, cfg.api.baseUrl]);
   useEffect(() => { setSlugCheck({ state: 'idle', slug: '', message: '' }); },
     [cfg.api.env, cfg.api.organizationId, cfg.api.orgToken, cfg.api.baseUrl, cfg.basics.slug]);
+  useEffect(() => {
+    setTargetEvent(null);
+    setDetectedOrgName('');
+    setEventActionState({ busy: '', kind: '', message: '' });
+    setOrgEvents({ loading: false, error: '', items: [], loadedKey: '' });
+  }, [cfg.api.env, cfg.api.organizationId, cfg.api.orgToken, cfg.api.baseUrl]);
   useEffect(() => savePresetLibrary(savedPresets), [savedPresets]);
+
+  const orgName = String(
+    detectedOrgName
+    || orgEvents.items.find((evt) => evt.organizationName)?.organizationName
+    || cfg.api.profileLabel
+    || '',
+  ).trim();
+
+  const orgEventsKey = `${cfg.api.env}|${cfg.api.organizationId}|${cfg.api.baseUrl}`;
+  const loadOrgEvents = async () => {
+    if (!cfg.api.organizationId || !cfg.api.orgToken) return;
+    setOrgEvents((cur) => ({ ...cur, loading: true, error: '' }));
+    try {
+      const { events } = await EVENT_MODEL.listOrganizationEvents(cfg.api, { perPage: 100 });
+      const foundOrgName = events.find((evt) => evt.organizationName)?.organizationName || '';
+      if (foundOrgName) setDetectedOrgName(foundOrgName);
+      setOrgEvents({ loading: false, error: '', items: events, loadedKey: orgEventsKey });
+    } catch (err) {
+      setOrgEvents((cur) => ({ ...cur, loading: false, error: err?.message || 'Could not load organization events.', loadedKey: orgEventsKey }));
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== 'patch') return undefined;
+    if (!cfg.api.organizationId || !cfg.api.orgToken) return undefined;
+    if (orgEvents.loadedKey === orgEventsKey || orgEvents.loading) return undefined;
+    const timer = window.setTimeout(() => { loadOrgEvents(); }, 400);
+    return () => window.clearTimeout(timer);
+  }, [mode, orgEventsKey, cfg.api.orgToken]);
+
+  const runOrgEventAction = async (kind, evt) => {
+    if (!evt?.id) return;
+    if (!cfg.api.adminEmail || !cfg.api.adminPassword) {
+      setEventActionState({ busy: '', kind: 'error', message: 'Enter admin email and password in Settings to archive or delete events.' });
+      return;
+    }
+    const label = `${evt.name || evt.slug} (${evt.slug} · #${evt.id})`;
+    const promptText = kind === 'delete'
+      ? `Permanently delete "${label}" in ${cfg.api.env}?\n\nClickBid will block deletion if the event has bids.`
+      : `Archive "${label}" in ${cfg.api.env}?\n\nIt will move out of active events to free an event slot.`;
+    if (!window.confirm(promptText)) return;
+
+    const actionFn = kind === 'delete' ? EVENT_MODEL.httpDeleteEvent : EVENT_MODEL.httpArchiveEvent;
+    const payload = {
+      baseUrl: cfg.api.baseUrl,
+      organizationId: cfg.api.organizationId,
+      adminEmail: cfg.api.adminEmail,
+      adminPassword: cfg.api.adminPassword,
+      eventId: evt.id,
+    };
+
+    setEventActionState({ busy: kind, kind: 'info', message: `${kind === 'delete' ? 'Deleting' : 'Archiving'} ${evt.slug}…` });
+    try {
+      let res;
+      try {
+        res = await actionFn(cfg.api.proxyUrl, payload);
+      } catch (err) {
+        if (!err?.requires2FA) throw err;
+        setEventActionState({ busy: kind, kind: 'info', message: `Admin login requires 2FA — opening ${cfg.api.browser} to verify…` });
+        await EVENT_MODEL.browserFallbackCaptureSession(cfg.api.proxyUrl, {
+          baseUrl: cfg.api.baseUrl,
+          organizationId: cfg.api.organizationId,
+          browser: cfg.api.browser,
+          adminEmail: cfg.api.adminEmail,
+          adminPassword: cfg.api.adminPassword,
+          headed: true,
+        });
+        res = await actionFn(cfg.api.proxyUrl, payload);
+      }
+      setTargetEvent(null);
+      setEventActionState({ busy: '', kind: 'ok', message: res?.message || `Event ${evt.slug} ${kind === 'delete' ? 'deleted' : 'archived'}.` });
+      await loadOrgEvents();
+    } catch (err) {
+      setEventActionState({ busy: '', kind: 'error', message: err?.message || `Could not ${kind} event.` });
+    }
+  };
+
+  const handleSelectTargetEvent = async (evt) => {
+    setTargetEvent(evt);
+    if (!evt?.id) return;
+    set('basics')({
+      ...(evt.name ? { name: evt.name } : {}),
+      ...(evt.slug ? { slug: evt.slug } : {}),
+      ...(evt.startDate ? { startDate: evt.startDate } : {}),
+      ...(evt.endDate ? { endDate: evt.endDate } : {}),
+      ...(evt.onCallDate ? { onCallDate: evt.onCallDate } : {}),
+      ...(evt.timezone ? { timezone: evt.timezone } : {}),
+    });
+    setLoadingEventDetail(true);
+    try {
+      const detail = await EVENT_MODEL.fetchEventDetail(cfg.api, evt.id);
+      setTargetEvent(detail);
+      set('basics')({
+        ...(detail.name ? { name: detail.name } : {}),
+        ...(detail.slug ? { slug: detail.slug } : {}),
+        ...(detail.startDate ? { startDate: detail.startDate } : {}),
+        ...(detail.endDate ? { endDate: detail.endDate } : {}),
+        ...(detail.onCallDate ? { onCallDate: detail.onCallDate } : {}),
+        ...(detail.timezone ? { timezone: detail.timezone } : {}),
+        ...(detail.contactFirstName ? { contactFirstName: detail.contactFirstName } : {}),
+        ...(detail.contactLastName ? { contactLastName: detail.contactLastName } : {}),
+      });
+    } catch (_) {
+      // Keep the list-level summary if single-event detail fails
+    } finally {
+      setLoadingEventDetail(false);
+    }
+  };
+
+  const togglePatchSection = (sectionKey) => {
+    setPatchSections((cur) => ({ ...cur, [sectionKey]: !cur[sectionKey] }));
+  };
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -839,6 +1255,9 @@ function App() {
   const openRunModal = () => {
     const builtRecipe = EVENT_MODEL.buildRecipe(cfg);
     setRunRequest({
+      mode,
+      targetEvent: mode === 'patch' ? cloneData(targetEvent) : null,
+      patchSections: mode === 'patch' ? { ...patchSections } : null,
       config: cloneData(cfg),
       recipe: cloneData(builtRecipe),
     });
@@ -968,6 +1387,12 @@ function App() {
       });
       if (result.status >= 200 && result.status < 300) {
         setTestState('ok');
+        try {
+          const parsed = JSON.parse(result.body || '{}');
+          const first = Array.isArray(parsed) ? parsed[0] : (Array.isArray(parsed?.data) ? parsed.data[0] : null);
+          const foundName = String(first?.organization_name || '').trim();
+          if (foundName) setDetectedOrgName(foundName);
+        } catch (_) { /* ignore */ }
       } else {
         setTestState('fail');
         let body = '';
@@ -981,38 +1406,125 @@ function App() {
     }
   };
 
+  const renderPatchOptIn = (stepId, label) => {
+    if (mode !== 'patch') return null;
+    const sectionKey = WIZARD.STEP_TO_PATCH_SECTION[stepId];
+    if (!sectionKey) return null;
+    const included = Boolean(patchSections[sectionKey]);
+    return (
+      <div className={`patch-optin-banner ${included ? 'is-included' : ''}`}>
+        <div>
+          <strong>Include {label} in patch</strong>
+          <small>{included ? 'This section will be applied when you run the patch.' : 'Skipped by default — turn on to include these changes in the patch.'}</small>
+        </div>
+        <Switch on={included} onClick={() => togglePatchSection(sectionKey)} />
+      </div>
+    );
+  };
+
   const renderStepBody = () => {
     switch (currentStep.id) {
       case 'connect':
-        return <ConnectStep cfg={cfg} set={set} switchEnv={switchEnv} onQuickStart={(preset) => {
-          if (preset.id === 'stocked') setCfg((current) => EVENT_MODEL.importRecipeConfig(current, STOCKED_RECIPE));
-          else WIZARD.applyQuickStart(setCfg, preset);
-          setQuickStartId(preset.id);
-        }} activeQuickStart={quickStartId} onTest={testConnection} testState={testState} testError={testError} />;
+        return (
+          <ConnectStep
+            cfg={cfg}
+            orgName={orgName}
+            mode={mode}
+            set={set}
+            switchEnv={switchEnv}
+            onLoadProfile={loadApiProfile}
+            onOpenSettings={() => { setShowHistory(false); setShowSettings(true); }}
+            onQuickStart={(preset) => {
+              if (preset.id === 'stocked') setCfg((current) => EVENT_MODEL.importRecipeConfig(current, STOCKED_RECIPE));
+              else WIZARD.applyQuickStart(setCfg, preset);
+              setQuickStartId(preset.id);
+            }}
+            activeQuickStart={quickStartId}
+            onTest={testConnection}
+            testState={testState}
+            testError={testError}
+            orgEvents={orgEvents}
+            targetEvent={targetEvent}
+            onRefreshOrgEvents={loadOrgEvents}
+            onSelectTargetEvent={handleSelectTargetEvent}
+            onArchiveTargetEvent={(evt) => runOrgEventAction('archive', evt)}
+            onDeleteTargetEvent={(evt) => runOrgEventAction('delete', evt)}
+            eventActionState={eventActionState}
+            loadingEventDetail={loadingEventDetail}
+          />
+        );
       case 'basics':
-        return <BasicsBody data={cfg.basics} baseUrl={cfg.api.baseUrl} set={set('basics')} slugCheck={slugCheck} onCheckSlug={checkSlugAvailability} />;
+        return (
+          <>
+            {renderPatchOptIn('basics', 'Event basics')}
+            <BasicsBody data={cfg.basics} baseUrl={cfg.api.baseUrl} set={set('basics')} slugCheck={slugCheck} onCheckSlug={checkSlugAvailability} />
+          </>
+        );
       case 'bidders':
-        return <BiddersBody data={cfg.bidders} set={set('bidders')} />;
+        return (
+          <>
+            {renderPatchOptIn('bidders', 'Add bidders')}
+            <BiddersBody data={cfg.bidders} set={set('bidders')} />
+          </>
+        );
       case 'items':
-        return <ItemsBody data={cfg.items} set={set('items')} />;
+        return (
+          <>
+            {renderPatchOptIn('items', 'Add items')}
+            <ItemsBody data={cfg.items} set={set('items')} />
+          </>
+        );
       case 'auction':
-        return <AuctionSettingsBody data={cfg.auctionSettings} bidders={cfg.bidders} set={set('auctionSettings')} />;
+        return (
+          <>
+            {renderPatchOptIn('auction', 'Auction settings')}
+            <AuctionSettingsBody data={cfg.auctionSettings} bidders={cfg.bidders} set={set('auctionSettings')} />
+          </>
+        );
       case 'tickets':
-        return <TicketPagesBody data={cfg.ticketPages} items={cfg.items} set={set('ticketPages')} basics={cfg.basics} api={cfg.api} />;
+        return (
+          <>
+            {renderPatchOptIn('tickets', 'Add ticket pages')}
+            <TicketPagesBody data={cfg.ticketPages} items={cfg.items} set={set('ticketPages')} basics={cfg.basics} api={cfg.api} />
+          </>
+        );
       case 'activity':
-        return <PostCreateActivityBody data={cfg.postCreateActivity} ticketPages={cfg.ticketPages} auctionSettings={cfg.auctionSettings} set={set('postCreateActivity')} />;
+        return (
+          <>
+            {renderPatchOptIn('activity', 'Run event activity')}
+            <PostCreateActivityBody data={cfg.postCreateActivity} ticketPages={cfg.ticketPages} auctionSettings={cfg.auctionSettings} set={set('postCreateActivity')} />
+          </>
+        );
       case 'review':
-        return <ReviewStep summary={summary} cfg={cfg} onJumpStep={goto} />;
+        return (
+          <ReviewStep
+            summary={summary}
+            cfg={cfg}
+            orgName={orgName}
+            mode={mode}
+            targetEvent={targetEvent}
+            patchSections={patchSections}
+            onTogglePatchSection={togglePatchSection}
+            onJumpStep={goto}
+          />
+        );
       default:
         return null;
     }
   };
+
+  const canSubmit = mode === 'patch'
+    ? WIZARD.canPatchEvent(cfg, targetEvent, patchSections)
+    : WIZARD.canCreateEvent(cfg, slugCheck);
 
   return (
     <>
       <TitleBar />
       <AppTop
         cfg={cfg}
+        orgName={orgName}
+        mode={mode}
+        onSwitchMode={(nextMode) => { setMode(nextMode); setStep(0); }}
         recentCount={recentEvents.length}
         onOpenHistory={() => { setShowSettings(false); setShowHistory(true); }}
         onOpenSettings={() => { setShowHistory(false); setShowSettings(true); }}
@@ -1033,16 +1545,17 @@ function App() {
         </div>
       )}
       <div className="wizard">
-        <StepRail cfg={cfg} slugCheck={slugCheck} step={step} onJump={goto} />
-        <StepCard step={currentStep}>
+        <StepRail cfg={cfg} mode={mode} targetEvent={targetEvent} patchSections={patchSections} slugCheck={slugCheck} step={step} onJump={goto} />
+        <StepCard step={currentStep} mode={mode}>
           {renderStepBody()}
           <WizardFooter
             step={step}
-            canCreate={WIZARD.canCreateEvent(cfg, slugCheck)}
+            mode={mode}
+            canSubmit={canSubmit}
             onBack={() => goto(step - 1)}
             onNext={() => goto(step + 1)}
             onSkip={() => goto(WIZARD.STEPS.length - 1)}
-            onCreate={openRunModal}
+            onSubmit={openRunModal}
           />
         </StepCard>
       </div>
@@ -1052,6 +1565,9 @@ function App() {
       )}
       {runRequest && (
         <RunModal
+          mode={runRequest.mode}
+          targetEvent={runRequest.targetEvent}
+          patchSections={runRequest.patchSections}
           config={runRequest.config}
           recipe={runRequest.recipe}
           onClose={() => setRunRequest(null)}

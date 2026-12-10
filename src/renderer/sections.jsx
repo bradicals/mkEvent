@@ -33,9 +33,18 @@ export function SectionTabs({ value, tabs, onChange }) {
   );
 }
 
-export function EnvironmentBody({ data, set, onSwitchEnv }) {
+export function EnvironmentBody({ data, set, onSwitchEnv, onLoadProfile, orgName = '', onOpenSettings }) {
   const allowedEnvironments = Object.entries(MODEL.ENVIRONMENTS).map(([value, preset]) => ({ value, label: preset.label }));
   const isSafe = allowedEnvironments.some(env => env.value === data.env);
+  const envProfiles = Object.entries(data.savedProfiles || {})
+    .filter(([, profile]) => profile && profile.env === data.env)
+    .sort(([, a], [, b]) => {
+      const la = (a.label || a.organizationId || '').toLowerCase();
+      const lb = (b.label || b.organizationId || '').toLowerCase();
+      return la.localeCompare(lb);
+    });
+  const activeProfileId = envProfiles.some(([id]) => id === data.selectedProfileId) ? data.selectedProfileId : '';
+  const displayOrgName = String(orgName || data.profileLabel || '').trim();
 
   return (
     <div className="form-grid">
@@ -47,7 +56,45 @@ export function EnvironmentBody({ data, set, onSwitchEnv }) {
         <div className="help">Only QA environments are listed. Production and local are intentionally excluded.</div>
       </div>
       <div className="field">
-        <label>Organization ID <span className="req">*</span></label>
+        <label>Saved organization ({data.env})</label>
+        <select
+          value={activeProfileId}
+          onChange={(e) => onLoadProfile?.(e.target.value)}
+          disabled={envProfiles.length === 0}
+        >
+          {envProfiles.length === 0 ? (
+            <option value="">No saved orgs for {data.env} yet</option>
+          ) : (
+            <>
+              <option value="">Custom / unsaved org…</option>
+              {envProfiles.map(([id, profile]) => (
+                <option key={id} value={id}>
+                  {profile.label ? `${profile.label} (#${profile.organizationId})` : `Org #${profile.organizationId}`}
+                </option>
+              ))}
+            </>
+          )}
+        </select>
+        <div className="help">
+          Switch between multiple saved orgs in {data.env}.{' '}
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              style={{ border: 0, background: 'transparent', padding: 0, color: 'var(--eyebrow)', fontWeight: 600, cursor: 'pointer', fontSize: 'inherit' }}
+            >
+              Manage in Settings
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="field span-full">
+        <label>
+          Organization ID <span className="req">*</span>
+          {displayOrgName && (
+            <span style={{ marginLeft: 8, fontWeight: 600, color: 'var(--eyebrow)' }}>— {displayOrgName}</span>
+          )}
+        </label>
         <input type="text" value={data.organizationId} onChange={e => set({ organizationId: e.target.value })} placeholder="Org ID or organization slug" />
         <div className="help">Used for org-scoped event endpoints.</div>
       </div>
@@ -55,7 +102,7 @@ export function EnvironmentBody({ data, set, onSwitchEnv }) {
         <div className={`callout ${isSafe ? '' : 'warn'}`}>
           <i className={`fa-solid ${isSafe ? 'fa-shield-halved' : 'fa-triangle-exclamation'}`}></i>
           <div>
-            <strong>{isSafe ? 'QA-safe default' : 'Use caution'}</strong> — mkEvent creates fresh test data in the selected environment. Landing page and bidder-facing pages use ClickBid defaults unless a specific API-supported setting is added later.
+            <strong>{isSafe ? 'QA-safe default' : 'Use caution'}</strong> — mkEvent targets non-prod environments only. Landing page and bidder-facing pages use ClickBid defaults unless configured.
           </div>
         </div>
       </div>
@@ -764,6 +811,122 @@ export function AuctionSettingsBody({ data, bidders, set }) {
             </div>
             <Switch on={settings.syncStartingBidderNumber} onClick={() => setBool('syncStartingBidderNumber')} />
           </div>
+        </div>
+
+        <div className="field span-full">
+          <div className="callout">
+            <i className="fa-solid fa-bag-shopping"></i>
+            <div><strong>Checkout &amp; Registration Extras</strong> — Optional overrides; leave as “Default (unchanged)” to keep ClickBid&apos;s existing value.</div>
+          </div>
+        </div>
+        <div className="field">
+          <label>Mobile Checkout</label>
+          <select
+            value={settings.mobileCheckout === true ? '1' : settings.mobileCheckout === false ? '0' : ''}
+            onChange={(e) => set({ mobileCheckout: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Charge Quantity Immediately</label>
+          <select
+            value={settings.chargeQuantityImmediately === true ? '1' : settings.chargeQuantityImmediately === false ? '0' : ''}
+            onChange={(e) => set({ chargeQuantityImmediately: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Auto-Assign Bidder Number</label>
+          <select
+            value={settings.autoAssignBidderNumber === true ? '1' : settings.autoAssignBidderNumber === false ? '0' : ''}
+            onChange={(e) => set({ autoAssignBidderNumber: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Require Bidder # at Check-In</label>
+          <select
+            value={settings.requireBidderNumberAtCheckin === true ? '1' : settings.requireBidderNumberAtCheckin === false ? '0' : ''}
+            onChange={(e) => set({ requireBidderNumberAtCheckin: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+
+        <div className="field span-full">
+          <div className="callout">
+            <i className="fa-solid fa-percent"></i>
+            <div><strong>Sales Tax &amp; Fair Market Value (FMV)</strong> — Applied via <code>post_user_taxes</code> and <code>post_user_features</code> only when set.</div>
+          </div>
+        </div>
+        <div className="field">
+          <label>Sales Tax (%)</label>
+          <input
+            type="number"
+            min="0"
+            max="100"
+            step="0.01"
+            placeholder="Unchanged"
+            value={settings.salesTaxPercent || ''}
+            onChange={(e) => set({ salesTaxPercent: e.target.value })}
+          />
+          <div className="help">Blank leaves ClickBid&apos;s current tax rate untouched.</div>
+        </div>
+        <div className="field">
+          <label>Tax Calculation Mode</label>
+          <select
+            value={settings.taxCalculationId || ''}
+            onChange={(e) => set({ taxCalculationId: e.target.value })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Fair Market Value (FMV)</option>
+            <option value="2">Full Purchase Price</option>
+            <option value="3">Provincial Sales Tax (BC PST)</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Show FMV on Preview</label>
+          <select
+            value={settings.showFmvPreview === true ? '1' : settings.showFmvPreview === false ? '0' : ''}
+            onChange={(e) => set({ showFmvPreview: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Show FMV on Bidding Site</label>
+          <select
+            value={settings.showFmvBrowse === true ? '1' : settings.showFmvBrowse === false ? '0' : ''}
+            onChange={(e) => set({ showFmvBrowse: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Show FMV on Receipts</label>
+          <select
+            value={settings.showFmvReceipt === true ? '1' : settings.showFmvReceipt === false ? '0' : ''}
+            onChange={(e) => set({ showFmvReceipt: e.target.value === '' ? null : e.target.value === '1' })}
+          >
+            <option value="">Default (unchanged)</option>
+            <option value="1">Yes</option>
+            <option value="0">No</option>
+          </select>
         </div>
       </div>
     </div>

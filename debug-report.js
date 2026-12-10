@@ -45,16 +45,19 @@
     const event = recipe?.event || {};
     const verificationError = result?.verification?.error || '';
 
+    const isPatch = result?.mode === 'patch';
     const header = [
       'mkEvent debug report',
       `Generated: ${generatedAt || '(unknown)'}`,
       `App version: ${appVersion || '(unknown)'}`,
       `Environment: ${env.id || '(unknown)'} (${env.baseUrl || 'n/a'})`,
       `Status: ${failed ? 'failed' : 'success'}`,
-      `Event: ${event.name || 'Untitled event'} / keyword ${event.slug || '(none)'} / id ${result?.eventId || '—'}`,
+      `Event: ${event.name || 'Untitled event'} / keyword ${result?.eventSlug || event.slug || '(none)'} / id ${result?.eventId || '—'}`,
       `Admin URL: ${result?.adminUrl || '(unavailable)'}`,
       `Public URL: ${result?.publicUrl || '(unavailable)'}`,
-      `Bidders: ${recipe?.bidders?.count ?? '?'}   Items: ${recipe?.items?.count ?? '?'}`,
+      isPatch
+        ? `Mode: patch (${(result?.sectionsApplied || []).join(', ') || 'none'})   Bidders added: ${result?.biddersAdded ?? 0}   Items added: ${result?.itemsAdded ?? 0}`
+        : `Bidders: ${recipe?.bidders?.count ?? '?'}   Items: ${recipe?.items?.count ?? '?'}`,
     ];
     if (failed) header.push(`Error: ${error}`);
     header.push(`Verification: ${verificationError ? `FAILED — ${verificationError}` : 'OK'}`);

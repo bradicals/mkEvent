@@ -477,3 +477,71 @@ test('POST /fallback/post-create-activity-http maps cancelled error to HTTP 499'
     assert.strictEqual(json.error, 'run_cancelled');
   });
 });
+
+test('POST /fallback/apply-event-setup-http dispatches to runHttpAdmin, validates fields, and blocks prod cbo.io', async () => {
+  const stub = async (action, payload) => ({ ok: true, action, eventId: payload.eventId, eventSlug: payload.eventSlug });
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    const okRes = await fetch(`${proxyBase}/fallback/apply-event-setup-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2716',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591', eventSlug: 'qaev',
+      }),
+    });
+    const okJson = await okRes.json();
+    assert.strictEqual(okRes.status, 200);
+    assert.strictEqual(okJson.action, 'apply-event-setup-http');
+    assert.strictEqual(okJson.eventId, '4591');
+
+    const badRes = await fetch(`${proxyBase}/fallback/apply-event-setup-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1', organizationId: '2716',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591',
+      }),
+    });
+    assert.strictEqual(badRes.status, 400);
+
+    const prodRes = await fetch(`${proxyBase}/fallback/apply-event-setup-http`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'https://cbo.io', organizationId: '2716',
+        adminEmail: 'a', adminPassword: 'p', eventId: '4591', eventSlug: 'prod-ev',
+      }),
+    });
+    assert.strictEqual(prodRes.status, 403);
+  });
+});
+
+test('POST /fallback/archive-event-http and delete-event-http dispatch, validate fields, and block prod', async () => {
+  const stub = async (action, payload) => ({ ok: true, action, eventId: payload.eventId });
+  await withProxy({ runHttpAdmin: stub }, async (proxyBase) => {
+    for (const route of ['archive-event-http', 'delete-event-http']) {
+      const okRes = await fetch(`${proxyBase}/fallback/${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: 'http://127.0.0.1', organizationId: '2716',
+          adminEmail: 'a', adminPassword: 'p', eventId: '4591',
+        }),
+      });
+      const okJson = await okRes.json();
+      assert.strictEqual(okRes.status, 200);
+      assert.strictEqual(okJson.action, route);
+      assert.strictEqual(okJson.eventId, '4591');
+
+      const prodRes = await fetch(`${proxyBase}/fallback/${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: 'https://cbo.io', organizationId: '2716',
+          adminEmail: 'a', adminPassword: 'p', eventId: '4591',
+        }),
+      });
+      assert.strictEqual(prodRes.status, 403);
+    }
+  });
+});
