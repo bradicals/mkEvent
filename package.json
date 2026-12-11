@@ -8,6 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test",
+    "mcp": "node src/mcp/mkevent-mcp.cjs",
+    "mcp:sync": "electron . --export-mcp-profiles",
     "electron:dev": "node scripts/electron-dev.mjs",
     "electron:start": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win",
@@ -24,6 +26,8 @@
       "dist/**/*",
       "src/main/**/*",
       "!src/main/**/*.test.*",
+      "src/mcp/**/*",
+      "!src/mcp/**/*.test.*",
       "src/preload/**/*",
       "browser-fallback.cjs",
       "package.json"

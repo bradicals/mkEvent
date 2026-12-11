@@ -85,6 +85,7 @@ ipcMain.on('window:close', (event) => BrowserWindow.fromWebContents(event.sender
 
 const isDev = Boolean(process.env.MKEVENT_RENDERER_URL);
 const isSmokeCheck = process.argv.includes('--smoke-check');
+const isExportMcpProfiles = process.argv.includes('--export-mcp-profiles');
 
 function smokeResultPath() {
   const arg = process.argv.find((a) => a.startsWith('--smoke-result='));
@@ -240,6 +241,37 @@ async function startProxyWithRetry() {
 }
 
 async function boot() {
+  if (isExportMcpProfiles) {
+    try {
+      const file = secureSettingsFile();
+      if (!fs.existsSync(file)) {
+        process.stderr.write(`No encrypted settings file found at ${file}\n`);
+        app.exit(1);
+        return;
+      }
+      if (!safeStorage.isEncryptionAvailable()) {
+        process.stderr.write('OS safeStorage encryption is unavailable.\n');
+        app.exit(1);
+        return;
+      }
+      const rawJson = safeStorage.decryptString(fs.readFileSync(file));
+      const saved = JSON.parse(rawJson);
+      const {
+        defaultConfigPath,
+        buildMcpProfilesFromLocalSettings,
+        writeMcpProfilesFile,
+      } = require('../mcp/mcp-config.cjs');
+      const data = buildMcpProfilesFromLocalSettings(saved);
+      const maskedSummary = writeMcpProfilesFile(defaultConfigPath(), data);
+      process.stdout.write(`${JSON.stringify(maskedSummary, null, 2)}\n`);
+      app.exit(0);
+    } catch (err) {
+      process.stderr.write(`Failed to export MCP profiles: ${err?.message || err}\n`);
+      app.exit(1);
+    }
+    return;
+  }
+
   Menu.setApplicationMenu(null);
   if (app.isPackaged) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(process.resourcesPath, 'ms-playwright');
