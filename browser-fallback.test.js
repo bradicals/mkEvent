@@ -170,6 +170,25 @@ test('resolvePostCreatePurchaseTargetForOrdinal rotates mixed targets by purchas
   assert.equal(third.targetType, 'individual-ticket');
 });
 
+test('resolvePostCreatePurchaseTargetForOrdinal skips $0 tickets for credit card purchases', () => {
+  const resolved = fallback.resolvePostCreatePurchaseTarget({
+    enabled: true,
+    ticketPurchases: { pageIndex: 0, targetMode: 'mixed' },
+  }, {
+    enabled: true,
+    pages: [{
+      formName: 'tix',
+      individualTickets: [{ name: 'General', price: 100, ticketsPerPurchase: 1 }, { name: 'VIP Free', price: 0, ticketsPerPurchase: 1 }],
+      sponsors: [],
+    }],
+  });
+
+  assert.equal(fallback.resolvePostCreatePurchaseTargetForOrdinal(resolved, 1).targetConfig.price, 0, 'non-card purchases still rotate onto $0 tickets');
+  for (const ordinal of [0, 1, 2, 3]) {
+    assert.equal(fallback.resolvePostCreatePurchaseTargetForOrdinal(resolved, ordinal, { requirePaid: true }).targetConfig.price, 100);
+  }
+});
+
 test('buildTicketPurchaseExecutionPlan expands the configured payment mix in deterministic order', () => {
   assert.deepEqual(
     fallback.buildTicketPurchaseExecutionPlan({

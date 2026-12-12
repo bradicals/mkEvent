@@ -119,7 +119,7 @@ test('httpCreateEvent parses event id from response html data-id', async () => {
   }, { fetchImpl, allowlist: new Set(['cbotriage.bid']) });
   assert.equal(out.eventId, '4591');
   assert.equal(out.eventSlug, 'qa-x');
-  assert.equal(out.adminUrl, 'https://cbotriage.bid/app/public/admin/qa-x/manage-bidders');
+  assert.equal(out.adminUrl, 'https://cbotriage.bid/admin/welcome.php?slug=qa-x&destroy=1');
 });
 
 test('httpCreateEvent throws on keyword-in-use', async () => {

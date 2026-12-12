@@ -255,6 +255,16 @@ async function tryResumeSavedSession({ fetchImpl = fetch, baseUrl, organizationI
   }
 }
 
+function scrapeHiddenToken(html) {
+  const inputTags = String(html || '').match(/<input\b[^>]*>/gi) || [];
+  for (const tag of inputTags) {
+    if (!/\bid=["']token["']/i.test(tag)) continue;
+    const m = tag.match(/\bvalue=["']([^"']+)["']/i);
+    if (m && m[1] && m[1].trim()) return m[1].trim();
+  }
+  return '';
+}
+
 async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPassword, organizationId, allowlist, sessionDir }) {
   // Preserve persistent saved cookies (such as ClickBid's `trusted-device-*` 2FA
   // trust cookie) while dropping any stale PHPSESSID so GET /admin/login.php always
@@ -292,9 +302,10 @@ async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPasswor
   }
 
   let laravelCsrf = scrapeCsrfMeta(afterLogin.body);
+  let adminApiToken = scrapeHiddenToken(afterLogin.body);
 
-  // 3. Org selection if required
-  if (/select-organization/i.test(afterLogin.url)) {
+  // 3. Org selection if required (skip when caller passes no organizationId, e.g. cross-org super-admin snapshot)
+  if (/select-organization/i.test(afterLogin.url) && String(organizationId || '').trim()) {
     const of = scrapeOrgForm(afterLogin.body);
     const orgAction = new URL(of.action, afterLogin.url).href;
     const field = of.selectName || 'organization-id';
@@ -303,9 +314,10 @@ async function adminLogin({ fetchImpl = fetch, baseUrl, adminEmail, adminPasswor
       throw new Error(`Organization selection failed for org ${organizationId} (still on select-organization)`);
     }
     laravelCsrf = scrapeCsrfMeta(afterOrg.body) || laravelCsrf;
+    adminApiToken = scrapeHiddenToken(afterOrg.body) || adminApiToken;
   }
 
-  return { jar, request, base, organizationId: String(organizationId || ''), laravelCsrf };
+  return { jar, request, base, organizationId: String(organizationId || ''), laravelCsrf, adminApiToken };
 }
 
 function createSessionPool({ ttlMs = SESSION_TTL_MS, sessionDir = null } = {}) {
@@ -1832,7 +1844,7 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
         // immediately handed off to the browser, skip scraping the ticket HTML altogether.
         if (creditCardBlockedByRecaptcha && nonCardTasks.length === 0) {
           for (const task of cardTasks) {
-            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex);
+            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex, { requirePaid: true });
             deferredCreditCards.push({
               purchaseIndex: task.purchaseIndex,
               addDonation: donationFlags[task.purchaseIndex] === true,
@@ -1877,7 +1889,9 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
 
         const runSinglePurchase = async ({ paymentMethod, purchaseIndex }) => {
           throwIfAborted(signal);
-          const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseIndex);
+          const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseIndex, {
+            requirePaid: paymentMethod === 'credit_card',
+          });
           const addDonation = donationFlags[purchaseIndex] === true;
           if (paymentMethod === 'credit_card' && creditCardBlockedByRecaptcha) {
             return {
@@ -2097,7 +2111,7 @@ async function runHttpTicketPurchases({ session, fetchImpl, allowlist, base, eve
         if (cardTasks.length > 0 && creditCardBlockedByRecaptcha) {
           for (const task of cardTasks) {
             if (results[task.purchaseIndex]) continue;
-            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex);
+            const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, task.purchaseIndex, { requirePaid: true });
             results[task.purchaseIndex] = {
               deferredCreditCard: {
                 purchaseIndex: task.purchaseIndex,
@@ -2213,8 +2227,9 @@ async function runHttpAuctionActivity({ base, eventSlug, normalized, eligibleBid
               headers: bidappJsonHeaders(csrfToken, xsrfToken),
               signal,
             });
-            if (bidResp.status >= 400) {
-              throw new Error(String(bidResp.body || `HTTP ${bidResp.status}`).slice(0, 300));
+            const bidBody = parseJsonSafe(bidResp.body);
+            if (bidResp.status >= 400 || bidBody?.type === 'danger' || bidBody?.type === 'error' || bidBody?.success === false) {
+              throw new Error(String(bidBody?.message || bidResp.body || `HTTP ${bidResp.status}`).slice(0, 300));
             }
             biddingBidderIds.add(String(step.bidder.id));
             bucketApplied.push({
@@ -2311,8 +2326,9 @@ async function runHttpDonationActivity({ base, eventSlug, normalized, eligibleBi
             headers: bidappJsonHeaders(csrfToken, xsrfToken),
             signal,
           });
-          if (r.status >= 400) {
-            throw new Error(String(r.body || `HTTP ${r.status}`).slice(0, 300));
+          const donBody = parseJsonSafe(r.body);
+          if (r.status >= 400 || donBody?.type === 'danger' || donBody?.type === 'error' || donBody?.success === false) {
+            throw new Error(String(donBody?.message || r.body || `HTTP ${r.status}`).slice(0, 300));
           }
           donatingBidderIds.add(String(task.bidder.id));
           return {
@@ -2770,6 +2786,7 @@ module.exports = {
   createSessionPool,
   assertAllowed,
   scrapeLoginForm,
+  scrapeHiddenToken,
   scrapeFormValues,
   scrapePublicTicketFormSnapshot,
   scrapeCustomPaymentTypeRows,

@@ -11,16 +11,23 @@
   const BLUEPRINT_TYPE = 'mkEvent.EventBlueprint';
   const BLUEPRINT_SCHEMA_VERSION = 1;
 
-  const FIRST_NAMES = [
-    'Alex', 'Jordan', 'Taylor', 'Morgan', 'Casey', 'Riley', 'Avery', 'Quinn',
-    'Parker', 'Skyler', 'Rowan', 'Sage', 'Finley', 'Emerson', 'Dakota', 'Hayden',
-    'Cameron', 'Reese', 'Blake', 'Kendall', 'Logan', 'Peyton', 'Harper', 'Sawyer',
-  ];
-  const LAST_NAMES = [
-    'Mercer', 'Bennett', 'Holloway', 'Caldwell', 'Sinclair', 'Whitaker', 'Langley', 'Harrington',
-    'Kensington', 'Prescott', 'Donovan', 'Gallagher', 'Vance', 'Sterling', 'Sutton', 'Monroe',
-    'Thornton', 'Delgado', 'Castillo', 'Nakamura', 'Lindqvist', 'Kowalski', 'Brennan', 'Marlowe',
-  ];
+  let _cachedFaker = null;
+  function getFaker() {
+    if (_cachedFaker) return _cachedFaker;
+    if (typeof globalThis !== 'undefined' && globalThis.__mkEventFaker) {
+      _cachedFaker = globalThis.__mkEventFaker;
+      return _cachedFaker;
+    }
+    if (typeof require === 'function') {
+      _cachedFaker = require('@faker-js/faker/locale/en_US').faker;
+      return _cachedFaker;
+    }
+    throw new Error('@faker-js/faker/locale/en_US is not available.');
+  }
+
+  function sanitizeEmailToken(str, fallback = 'guest') {
+    return String(str || '').toLowerCase().replace(/[^a-z0-9]/g, '') || fallback;
+  }
   const TICKET_NAMES = ['General Admission', 'VIP Admission', 'Early Bird Ticket', 'Patron Pass', 'Table Guest'];
   const SPONSOR_NAMES = ['Gold Sponsor', 'Silver Sponsor', 'Platinum Sponsor', 'Event Benefactor', 'Table Host'];
   const UNDERWRITING_NAMES = ['Dessert Sponsor', 'Entertainment Underwriter', 'Reception Sponsor', 'Decor Underwriter'];
@@ -158,19 +165,19 @@
       const records = [];
       const usedPhones = new Set();
       let nextNum = startNum;
+      const faker = getFaker();
       for (const cohort of cohorts) {
         const count = Math.max(0, Math.round(Number(cohort?.count) || 0));
         for (let i = 0; i < count; i += 1) {
-          const idx = records.length;
-          const first = pick(FIRST_NAMES, rng, idx);
-          const last = pick(LAST_NAMES, rng, idx + Math.floor(rng() * 5));
+          const first = faker.person.firstName();
+          const last = faker.person.lastName();
           const num = nextNum;
           nextNum += 1;
           records.push({
             bidder_number: num,
             first_name: first,
             last_name: last,
-            email: cohort.hasEmail ? `${first.toLowerCase()}.${last.toLowerCase()}.${num}@sink.sendgrid.net` : '',
+            email: cohort.hasEmail ? `${sanitizeEmailToken(first, 'bidder')}.${sanitizeEmailToken(last, 'guest')}.${num}@sink.sendgrid.net` : '',
             phone: cohort.hasPhone ? fakePhoneForRegion(cohort.phoneRegion || 'US', rng, usedPhones) : '',
             accept_texts: Boolean(cohort.acceptTexts),
           });
@@ -214,7 +221,10 @@
 
   function hydrateItems(blueprint, rng) {
     const shapes = Array.isArray(blueprint?.items?.shapes) ? blueprint.items.shapes : [];
-    const startNum = Math.max(1, Math.round(Number(blueprint?.items?.summary?.startNumber) || 1));
+    const rawStartNum = Math.max(1, Math.round(Number(blueprint?.items?.summary?.startNumber) || 1));
+    // ClickBid pre-seeds 8 stock items (100-107) on every brand-new event;
+    // start cloned items at 108+ if the source started in 100-107 to avoid 422 retries.
+    const startNum = (rawStartNum >= 100 && rawStartNum <= 107) ? 108 : rawStartNum;
     const supportedTypes = new Set(['silent', 'live', 'donation', 'quantity']);
     const supportedShapes = shapes.filter((s) => supportedTypes.has(s?.type));
     const totalSupported = supportedShapes.reduce((sum, s) => sum + Math.max(0, Math.round(Number(s?.count) || 0)), 0);
@@ -339,11 +349,18 @@
     });
   }
 
-  function hydrateTicketPages(blueprint, rng) {
+  function hydrateTicketPages(blueprint, rng, items) {
     const bpPages = Array.isArray(blueprint?.ticketPages) ? blueprint.ticketPages : [];
     if (bpPages.length === 0) {
       return { enabled: false, preset: 'off', useFaker: false, pages: [] };
     }
+    // First cloned donation item, as the positional index event-model expects (bulk order: silent, live, donation, quantity).
+    const exactDonationIndex = items?.activeTab === 'exact'
+      ? (items.exact?.records || []).findIndex((r) => r.type === 'donation')
+      : -1;
+    const bulkDonationIndex = items?.activeTab === 'bulk' && Number(items.bulk?.donationCount) > 0
+      ? (Number(items.bulk.silentCount) || 0) + (Number(items.bulk.liveCount) || 0)
+      : -1;
 
     const pages = bpPages.slice(0, 10).map((page, pageIdx) => {
       const formName = pageIdx === 0 ? 'tix' : `tix${pageIdx + 1}`;
@@ -406,8 +423,8 @@
         selections,
         quantityItemBulkIndexes: [],
         quantityItemExactIndexes: [],
-        donationItemBulkIndexes: [],
-        donationItemExactIndexes: [],
+        donationItemBulkIndexes: page.hasDonationSection && bulkDonationIndex >= 0 ? [bulkDonationIndex] : [],
+        donationItemExactIndexes: page.hasDonationSection && exactDonationIndex >= 0 ? [exactDonationIndex] : [],
         pageCustomQuestions: [],
       };
     });
@@ -477,7 +494,10 @@
         amountMax: Math.max(25, Math.round(Number(act.donationActivity?.amountMax) || 250)),
         anonymousRate: Math.max(0, Math.min(100, anonRate)),
       },
-      butlerCheckouts: { enabled: false, perType: {} },
+      butlerCheckouts: {
+        enabled: false,
+        perType: {},
+      },
     };
   }
 
@@ -507,8 +527,12 @@
     const endDate = addDays(startDate, durationDays);
     const onCallDate = addDays(startDate, onCallOffset);
 
-    const contactFirst = pick(FIRST_NAMES, rng);
-    const contactLast = pick(LAST_NAMES, rng);
+    const faker = getFaker();
+    if (options.seed !== undefined && options.seed !== null) {
+      faker.seed(Number(options.seed) || 20261209);
+    }
+    const contactFirst = faker.person.firstName();
+    const contactLast = faker.person.lastName();
     const basics = {
       ...(currentConfig?.basics || {}),
       name: finalName,
@@ -519,7 +543,7 @@
       timezone: ev.timezone || currentConfig?.basics?.timezone || 'America/New_York',
       contactFirstName: contactFirst,
       contactLastName: contactLast,
-      contactEmail: `${contactFirst.toLowerCase()}.${contactLast.toLowerCase()}@sink.sendgrid.net`,
+      contactEmail: `${sanitizeEmailToken(contactFirst, 'qa')}.${sanitizeEmailToken(contactLast, 'contact')}@sink.sendgrid.net`,
       // Always provide a valid synthetic phone — API v4 EventResource omits phone,
       // and mkEvent requires contactPhone on Event Basics before Create is enabled.
       contactPhone: fakePhoneForRegion('US', rng),
@@ -527,8 +551,29 @@
 
     const bidders = hydrateBidders(blueprint, rng, Number(blueprint?.auctionSettings?.startingBidderNumber) || 100);
     const items = hydrateItems(blueprint, rng);
-    const ticketPages = hydrateTicketPages(blueprint, rng);
+    const ticketPages = hydrateTicketPages(blueprint, rng, items);
     const postCreateActivity = hydratePostCreateActivity(blueprint, ticketPages.enabled);
+
+    // When cloning a past/closed/invisible source event with post-create activity enabled,
+    // BidApp rejects bids/donations on non-Active items (status_id 3=Closed, 6=Invisible).
+    // Promote cloned silent/live/donation items to Active (1) if none are Active yet.
+    if (postCreateActivity.enabled && items.activeTab === 'exact' && Array.isArray(items.exact?.records)) {
+      if (postCreateActivity.auctionActivity?.enabled) {
+        const eligibleAuction = items.exact.records.filter((r) => (
+          (postCreateActivity.auctionActivity.includeSilent !== false && r.type === 'silent')
+          || (postCreateActivity.auctionActivity.includeLive && r.type === 'live')
+        ));
+        if (eligibleAuction.length > 0 && !eligibleAuction.some((r) => Number(r.status_id) === 1)) {
+          for (const rec of eligibleAuction) rec.status_id = 1;
+        }
+      }
+      if (postCreateActivity.donationActivity?.enabled) {
+        const eligibleDonations = items.exact.records.filter((r) => r.type === 'donation');
+        if (eligibleDonations.length > 0 && !eligibleDonations.some((r) => Number(r.status_id) === 1)) {
+          for (const rec of eligibleDonations) rec.status_id = 1;
+        }
+      }
+    }
 
     const bpAs = blueprint.auctionSettings;
     const baseAs = { ...(currentConfig?.auctionSettings || {}) };

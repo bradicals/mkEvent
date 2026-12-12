@@ -39,22 +39,32 @@ test('pickSafeBidder prefers a bidder with no email and no phone', () => {
   assert.equal(safe.hasPhone, false);
 });
 
-test('mkevent_list_events filters, sorts, and adds admin/public URLs', async () => {
+test('mkevent_list_events passes apiConfig as first arg, filters, and adds admin/public URLs', async () => {
+  let receivedApiConfig = null;
+  let receivedOpts = null;
   const handlers = createMcpHandlers({
     loadProfiles: makeLoadedProfiles,
     proxyManager: { getProxyUrl: async () => 'http://127.0.0.1:12345/proxy', close: async () => {} },
-    listEvents: async () => ({
-      activeCount: 2,
-      archivedCount: 1,
-      events: [
-        { id: '501', slug: 'springgala', name: 'Spring Gala', startDate: '2026-12-10', endDate: '2026-12-10', isArchived: false },
-        { id: '500', slug: 'winterball', name: 'Winter Ball', startDate: '2026-12-01', endDate: '2026-12-01', isArchived: false },
-      ],
-    }),
+    listEvents: async (apiConfig, opts) => {
+      receivedApiConfig = apiConfig;
+      receivedOpts = opts;
+      return {
+        activeCount: 2,
+        archivedCount: 1,
+        events: [
+          { id: '501', slug: 'springgala', name: 'Spring Gala', startDate: '2026-12-10', endDate: '2026-12-10', isArchived: false },
+          { id: '500', slug: 'winterball', name: 'Winter Ball', startDate: '2026-12-01', endDate: '2026-12-01', isArchived: false },
+        ],
+      };
+    },
   });
 
-  const out = await handlers.handleToolCall('mkevent_list_events', { env: 'dev2', search: 'spring' });
+  const out = await handlers.handleToolCall('mkevent_list_events', { env: 'dev2', search: 'spring', includeArchived: true });
   assert.equal(out.ok, true);
+  assert.equal(receivedApiConfig.proxyUrl, 'http://127.0.0.1:12345/proxy');
+  assert.equal(receivedApiConfig.organizationId, '2716');
+  assert.equal(receivedApiConfig.orgToken, 'dev2-secret-token');
+  assert.equal(receivedOpts.includeArchived, true);
   assert.equal(out.activeCount, 2);
   assert.equal(out.returnedCount, 1);
   assert.equal(out.events[0].slug, 'springgala');
@@ -64,11 +74,13 @@ test('mkevent_list_events filters, sorts, and adds admin/public URLs', async () 
 
 test('mkevent_snapshot returns Zero-PII EventBlueprint and summary', async () => {
   let receivedPayload = null;
+  let receivedOpts = null;
   const handlers = createMcpHandlers({
     loadProfiles: makeLoadedProfiles,
     proxyManager: { getProxyUrl: async () => 'http://127.0.0.1:12345/proxy', close: async () => {} },
-    snapshotEvent: async (payload) => {
+    snapshotEvent: async (payload, opts) => {
       receivedPayload = payload;
+      receivedOpts = opts;
       return {
         ok: true,
         blueprint: {
@@ -87,6 +99,8 @@ test('mkevent_snapshot returns Zero-PII EventBlueprint and summary', async () =>
   assert.equal(out.ok, true);
   assert.equal(receivedPayload.eventId, '501');
   assert.equal(receivedPayload.adminEmail, 'qa@example.com');
+  assert.ok(receivedOpts?.allowlist?.has('cbodev2.com'), 'must pass TRUSTED_CLICKBID_HOSTS allowlist');
+  assert.equal(receivedOpts?.allowlist?.has('cbo.io'), false, 'allowlist must never include prod cbo.io');
   assert.equal(out.summary.bidderCount, 10);
   assert.equal(out.summary.itemCount, 5);
   assert.equal(out.summary.ticketPageCount, 1);
@@ -165,8 +179,43 @@ test('mkevent_create hydrates a Zero-PII EventBlueprint and returns a compact Tr
   assert.equal(manifest.seeded.safeBidder.hasPhone, false);
   assert.equal(manifest.appliedSettings.salesTaxPercent, '7.5');
   assert.equal(manifest.appliedSettings.taxCalculationId, '2');
-  assert.equal(capturedRecipe.postCreateActivity.enabled, false, 'headless create skips activity by default unless includeActivity=true');
+  assert.equal(capturedRecipe.postCreateActivity.enabled, true, 'blueprint clones include hydrated activity by default unless includeActivity=false');
   assert.deepEqual(manifest.warnings, ['[settings] Minor warning']);
+});
+
+test('mkevent_create resolves a blueprintId handle from mkevent_snapshot and rejects unknown ids', async () => {
+  let capturedRecipe = null;
+  const handlers = createMcpHandlers({
+    loadProfiles: makeLoadedProfiles,
+    proxyManager: { getProxyUrl: async () => 'http://127.0.0.1:12345/proxy', close: async () => {} },
+    snapshotEvent: async () => ({
+      ok: true,
+      blueprint: {
+        blueprintType: 'mkEvent.EventBlueprint',
+        schemaVersion: 1,
+        eventShape: { timezone: 'America/Chicago', startOffsetDays: 0, durationDays: 1 },
+        bidders: { summary: { totalCount: 2 }, cohorts: [{ count: 2, hasEmail: true, hasPhone: true, phoneRegion: 'US' }] },
+        items: { summary: { totalCount: 1, startNumber: 1 }, shapes: [{ type: 'silent', statusId: 1, count: 1, startingBidMin: 10, startingBidMax: 10, bidIncrementMin: 5, fmvMin: 0, fmvMax: 0 }] },
+        ticketPages: [],
+      },
+    }),
+    createEvent: async (_config, recipe) => {
+      capturedRecipe = recipe;
+      return { eventId: '6001', eventSlug: recipe.event.slug, adminUrl: '', publicUrl: '' };
+    },
+  });
+
+  const snap = await handlers.handleToolCall('mkevent_snapshot', { env: 'dev2', eventId: '501' });
+  assert.match(snap.blueprintId, /^bp-dev2-501-/);
+  const manifest = await handlers.handleToolCall('mkevent_create', { env: 'dev2', blueprintId: snap.blueprintId, name: 'Handle Clone', seed: 3 });
+  assert.equal(manifest.ok, true);
+  assert.equal(capturedRecipe.bidders.count, 2);
+  assert.equal(capturedRecipe.items.count, 1);
+
+  await assert.rejects(
+    handlers.handleToolCall('mkevent_create', { env: 'dev2', blueprintId: 'bp-nope' }),
+    /Unknown or expired blueprintId/,
+  );
 });
 
 test('mkevent_create expands ticketPreset="full" and preset-only ticketPages without needing explicit pages[]', async () => {
@@ -232,6 +281,89 @@ test('mkevent_patch infers sections and forwards targeted patch to CreationEngin
   assert.equal(capturedSections.auctionSettings, true);
   assert.equal(capturedSections.bidders, false);
   assert.deepEqual(out.sectionsApplied, ['auctionSettings']);
+});
+
+test('mkevent_open_setup launches local wizard and mkevent_archive/delete enforce guardrails', async () => {
+  let archivedId = null;
+  let deletedId = null;
+  const handlers = createMcpHandlers({
+    loadProfiles: makeLoadedProfiles,
+    proxyManager: { getProxyUrl: async () => 'http://127.0.0.1:12345/proxy', close: async () => {} },
+    startSetupWizard: async () => ({
+      url: 'http://127.0.0.1:41234/setup?nonce=abc',
+      browserOpened: true,
+      done: new Promise(() => {}),
+      close: () => {},
+    }),
+    archiveEvent: async (payload, opts) => {
+      assert.ok(opts?.allowlist?.has('cbodev2.com'), 'archive must pass allowlist');
+      archivedId = payload.eventId;
+      return { ok: true, message: 'Archived' };
+    },
+    deleteEvent: async (payload, opts) => {
+      assert.ok(opts?.allowlist?.has('cbodev2.com'), 'delete must pass allowlist');
+      deletedId = payload.eventId;
+      return { ok: true, message: 'Deleted' };
+    },
+  });
+
+  const setup = await handlers.handleToolCall('mkevent_open_setup', {});
+  assert.equal(setup.ok, true);
+  assert.equal(setup.browserOpened, true);
+  assert.match(setup.setupUrl, /^http:\/\/127\.0\.0\.1:41234\/setup\?nonce=/);
+
+  const arch = await handlers.handleToolCall('mkevent_archive_event', { env: 'dev2', eventId: '5999' });
+  assert.equal(arch.ok, true);
+  assert.equal(archivedId, '5999');
+
+  await assert.rejects(
+    () => handlers.handleToolCall('mkevent_delete_event', { env: 'dev2', eventId: '5999', confirmDelete: false }),
+    /confirmDelete must be explicitly set to true/i,
+  );
+  const del = await handlers.handleToolCall('mkevent_delete_event', { env: 'dev2', eventId: '5999', confirmDelete: true });
+  assert.equal(del.ok, true);
+  assert.equal(deletedId, '5999');
+
+  await handlers.close();
+});
+
+test('mkevent_create hands off long-running jobs cleanly and mkevent_job_status returns final manifest', async () => {
+  let finishCreate;
+  const handlers = createMcpHandlers({
+    loadProfiles: makeLoadedProfiles,
+    defaultWaitMs: 30,
+    proxyManager: { getProxyUrl: async () => 'http://127.0.0.1:12345/proxy', close: async () => {} },
+    createEvent: async (_config, recipe, callbacks) => {
+      callbacks?.onLog?.({ kind: 'ok', tag: 'event', msg: `HTTP admin created event.id=7777, keyword=${recipe.event.slug}` });
+      callbacks?.onProgress?.({ label: 'Seeding bidders (400/1500)…', pct: 35 });
+      await new Promise((resolve) => { finishCreate = resolve; });
+      return {
+        eventId: '7777',
+        eventSlug: recipe.event.slug,
+        postCreateActivity: { applied: [{ section: 'auctionActivity' }, { section: 'ticketPurchase' }], skipped: [], warnings: [] },
+      };
+    },
+  });
+
+  const pending = await handlers.handleToolCall('mkevent_create', {
+    env: 'dev2',
+    name: 'Long Clone Test',
+    biddersCount: 5,
+  });
+  assert.equal(pending.ok, true);
+  assert.equal(pending.status, 'running');
+  assert.ok(pending.jobId);
+  assert.equal(pending.event.id, '7777');
+  assert.match(pending.progress, /Seeding bidders/);
+  assert.match(pending.nextStep, /mkevent_job_status/);
+
+  finishCreate();
+  const done = await handlers.handleToolCall('mkevent_job_status', { jobId: pending.jobId, waitSeconds: 5 });
+  assert.equal(done.ok, true);
+  assert.equal(done.mode, 'create');
+  assert.equal(done.event.id, '7777');
+  assert.equal(done.postCreateActivity.applied.bids, 1);
+  assert.equal(done.postCreateActivity.applied.ticketPurchases, 1);
 });
 
 test('mkevent-mcp stdio --self-test passes end-to-end over real JSON-RPC', () => {

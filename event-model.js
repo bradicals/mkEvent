@@ -136,7 +136,9 @@
     const slug = String(eventSlug || '').trim();
     const cleanBaseUrl = trimTrailingSlash(baseUrl);
     if (!slug || !cleanBaseUrl) return '';
-    return `${cleanBaseUrl}/app/public/admin/${encodeURIComponent(slug)}/manage-bidders`;
+    // Use welcome.php?slug=<slug>&destroy=1 so ClickBid's legacy PHP session
+    // switches cleanly to this event (avoiding stale sidebar links to an older event).
+    return `${cleanBaseUrl}/admin/welcome.php?slug=${encodeURIComponent(slug)}&destroy=1`;
   }
 
   function buildPublicEventUrl(baseUrl, eventSlug, formName = '') {
@@ -744,10 +746,16 @@
   function normalizeAuctionActivity(section) {
     const defaults = DEFAULT_CONFIG.postCreateActivity.auctionActivity;
     const base = section || {};
+    const parsedBidCount = (base.bidCount !== undefined && base.bidCount !== null && base.bidCount !== '' && Number.isFinite(Number(base.bidCount)))
+      ? Math.max(0, Number(base.bidCount))
+      : defaults.bidCount;
+    const parsedMaxBidCount = (base.maxBidCount !== undefined && base.maxBidCount !== null && base.maxBidCount !== '' && Number.isFinite(Number(base.maxBidCount)))
+      ? Math.max(0, Number(base.maxBidCount))
+      : defaults.maxBidCount;
     return {
       enabled: Boolean(base.enabled),
-      bidCount: Math.max(0, Number(base.bidCount) || defaults.bidCount),
-      maxBidCount: Math.max(0, Number(base.maxBidCount) || defaults.maxBidCount),
+      bidCount: parsedBidCount,
+      maxBidCount: parsedMaxBidCount,
       includeSilent: base.includeSilent !== false,
       includeLive: base.includeLive !== false,
     };
@@ -954,85 +962,34 @@
     };
   }
 
-  // ── Lightweight faker for realistic bidder data ────────────────────────
-  const FAKE_FIRST_NAMES = [
-    'James','Mary','Robert','Patricia','John','Jennifer','Michael','Linda',
-    'David','Elizabeth','William','Barbara','Richard','Susan','Joseph','Jessica',
-    'Thomas','Sarah','Christopher','Karen','Charles','Lisa','Daniel','Nancy',
-    'Matthew','Betty','Anthony','Margaret','Mark','Sandra','Donald','Ashley',
-    'Steven','Kimberly','Andrew','Emily','Paul','Donna','Joshua','Michelle',
-    'Kenneth','Carol','Kevin','Amanda','Brian','Dorothy','George','Melissa',
-    'Timothy','Deborah','Ronald','Stephanie','Edward','Rebecca','Jason','Sharon',
-    'Jeffrey','Laura','Ryan','Cynthia','Jacob','Kathleen','Gary','Amy',
-    'Nicholas','Angela','Eric','Shirley','Jonathan','Anna','Stephen','Brenda',
-    'Larry','Pamela','Justin','Emma','Scott','Nicole','Brandon','Helen',
-    'Benjamin','Samantha','Samuel','Katherine','Raymond','Christine','Gregory','Debra',
-    'Frank','Rachel','Alexander','Carolyn','Patrick','Janet','Jack','Catherine',
-    'Dennis','Maria','Jerry','Heather','Tyler','Diane','Aaron','Ruth',
-    'Maya','Liam','Olivia','Noah','Sophia','Lucas','Chloe','Ethan',
-    'Zoe','Mason','Hannah','Logan','Aria','Caleb','Nora','Owen',
-    'Elena','Julian','Avery','Leo','Scarlett','Wyatt','Hazel','Miles',
-    'Clara','Nolan','Audrey','Ezra','Stella','Mateo','Lydia','Theo',
-    'Naomi','Camila','Gavin','Mila','Cole','Ruby','Hudson','Ivy',
-    'Devon','Tessa','Roman','Sienna','Xavier','Priya','Kieran','Simone',
-  ];
-  const FAKE_LAST_NAMES = [
-    'Smith','Johnson','Williams','Brown','Jones','Garcia','Miller','Davis',
-    'Rodriguez','Martinez','Hernandez','Lopez','Gonzalez','Wilson','Anderson',
-    'Thomas','Taylor','Moore','Jackson','Martin','Lee','Perez','Thompson',
-    'White','Harris','Sanchez','Clark','Ramirez','Lewis','Robinson','Walker',
-    'Young','Allen','King','Wright','Scott','Torres','Nguyen','Hill',
-    'Flores','Green','Adams','Nelson','Baker','Hall','Rivera','Campbell',
-    'Mitchell','Carter','Roberts','Gomez','Phillips','Evans','Turner','Diaz',
-    'Parker','Cruz','Edwards','Collins','Reyes','Stewart','Morris','Morales',
-    'Murphy','Cook','Rogers','Gutierrez','Ortiz','Morgan','Cooper','Peterson',
-    'Bailey','Reed','Kelly','Howard','Ramos','Kim','Cox','Ward',
-    'Richardson','Watson','Brooks','Chavez','Wood','James','Bennett','Gray',
-    'Mendoza','Ruiz','Hughes','Price','Alvarez','Castillo','Sanders','Patel',
-    'Myers','Long','Ross','Foster','Jimenez','Powell','Sullivan','Wallace',
-    'Chen','Kowalski','Okafor','Delgado','Vargas','Houghton','Mercer','Whitaker',
-    'Caldwell','Sutton','Harrington','Bauer','Nakamura','Sinclair','Gallagher','Benson',
-    'Fletcher','Holloway','Vance','Romero','Donovan','Keller','Harmon','Cunningham',
-    'Montgomery','Bishop','Rowland','Dalton','McAllister','Serrano','Walsh','Larson',
-  ];
-  const FAKE_STREET_NAMES = [
-    'Oak','Maple','Cedar','Pine','Elm','Birch','Walnut','Willow',
-    'Spruce','Ash','Cherry','Laurel','Hickory','Chestnut','Sycamore','Magnolia',
-    'Peach','Poplar','Cypress','Hazel','Juniper','Aspen','Dogwood','Redwood',
-    'Alder','Hawthorn','Linden','Sequoia','Banyan','Olive','Acacia','Sassafras',
-  ];
-  const FAKE_STREET_SUFFIXES = ['St','Ave','Blvd','Dr','Ln','Ct','Way','Rd','Pl','Ter'];
-  const FAKE_CITIES = [
-    'Springfield','Franklin','Clinton','Georgetown','Salem','Madison',
-    'Arlington','Burlington','Manchester','Oxford','Cambridge','Rochester',
-    'Henderson','Kingston','Dover','Fairfield','Winston','Hamilton',
-    'Asheville','Savannah','Boulder','Saratoga','Naperville','Charleston',
-    'Tacoma','Annapolis','Pasadena','Flagstaff','Bozeman','Portsmouth',
-  ];
-  const FAKE_STATES = [
-    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA','HI','ID','IL','IN',
-    'IA','KS','KY','LA','ME','MD','MA','MI','MN','MS','MO','MT','NE','NV',
-    'NH','NJ','NM','NY','NC','ND','OH','OK','OR','PA','RI','SC','SD','TN',
-    'TX','UT','VT','VA','WA','WV','WI','WY',
-  ];
-
-  // Fresh per-session starting offset so realistic bidder lists vary across launches
-  // without flickering on UI re-renders within the same session.
-  const FAKE_BIDDER_SESSION_OFFSET = Math.floor(Math.random() * 997);
+  // ── Faker (@faker-js/faker en_US) for realistic bidder data ───────────
+  let _cachedFaker = null;
+  function getFaker() {
+    if (_cachedFaker) return _cachedFaker;
+    if (typeof globalThis !== 'undefined' && globalThis.__mkEventFaker) {
+      _cachedFaker = globalThis.__mkEventFaker;
+      return _cachedFaker;
+    }
+    if (typeof require === 'function') {
+      _cachedFaker = require('@faker-js/faker/locale/en_US').faker;
+      return _cachedFaker;
+    }
+    throw new Error('@faker-js/faker/locale/en_US is not available.');
+  }
 
   let _fakeIndex = 0;
   function fakeBidder(bidderNumber, config) {
+    const f = getFaker();
     const step = _fakeIndex++;
-    const i = step + FAKE_BIDDER_SESSION_OFFSET;
-    const first = FAKE_FIRST_NAMES[(i * 5 + 1) % FAKE_FIRST_NAMES.length];
-    const last = FAKE_LAST_NAMES[(i * 11 + 3 + Math.floor(step / FAKE_FIRST_NAMES.length)) % FAKE_LAST_NAMES.length];
-    const streetNum = 100 + ((i * 13 + 7) % 9900);
-    const street = FAKE_STREET_NAMES[(i * 11) % FAKE_STREET_NAMES.length];
-    const suffix = FAKE_STREET_SUFFIXES[(i * 3) % FAKE_STREET_SUFFIXES.length];
-    const city = FAKE_CITIES[(i * 5) % FAKE_CITIES.length];
-    const state = FAKE_STATES[(i * 9) % FAKE_STATES.length];
-    const zip = String(10000 + ((i * 17 + 1) % 89999));
-    const phone = `555${String((i * 311 + 7) % 10000000).padStart(7, '0')}`;
+    const first = f.person.firstName();
+    const last = f.person.lastName();
+    const emailFirst = first.toLowerCase().replace(/[^a-z0-9]/g, '') || 'bidder';
+    const emailLast = last.toLowerCase().replace(/[^a-z0-9]/g, '') || 'guest';
+    const address = f.location.streetAddress();
+    const city = f.location.city();
+    const state = f.location.state({ abbreviated: true });
+    const zip = f.location.zipCode('#####');
+    const phone = `555${String(((step + 1) * 7919 + Number(bidderNumber || 0) * 131) % 10000000).padStart(7, '0')}`;
     const emailDomain = String(config.emailDomain || 'example.com').toLowerCase();
 
     return {
@@ -1040,9 +997,9 @@
       first_name: clampString(first, 25),
       last_name: clampString(last, 35),
       accept_texts: Boolean(config.acceptTexts),
-      emails: [{ email: `${first.toLowerCase()}.${last.toLowerCase()}${bidderNumber}@${emailDomain}`, primary: true }],
+      emails: [{ email: `${emailFirst}.${emailLast}${bidderNumber}@${emailDomain}`, primary: true }],
       phones: [{ phone, primary: true }],
-      address: `${streetNum} ${street} ${suffix}`,
+      address,
       city,
       state,
       zip,

@@ -434,7 +434,8 @@ test('createEvent orchestrator runs mixed bulk + exact pipeline', async () => {
   const result = await engine.createEvent(config, recipe, callbacks);
 
   assert.equal(result.eventId, 'evt-full');
-  assert.ok(result.adminUrl.includes('/app/public/admin/'));
+  assert.ok(result.adminUrl.includes('/admin/welcome.php?slug='));
+  assert.ok(result.adminUrl.includes('&destroy=1'));
   assert.ok(result.publicUrl.includes('.cbodev2.com'));
 
   const messages = logs.map((l) => l.msg);
@@ -1158,9 +1159,14 @@ test('createEvent hands only deferred credit-card ticket purchases to browser fa
     },
   };
   const recipe = model.buildRecipe(config);
-  await engine.createEvent(config, recipe, noopProgress());
+  const result = await engine.createEvent(config, recipe, noopProgress());
 
   assert.ok(capturedBrowserPayload, 'scoped browser fallback should be called for deferred CC purchases');
+  assert.equal(
+    result.postCreateActivity.applied.filter((a) => a.section === 'ticketPurchase').length,
+    3,
+    'browser CC purchases must be merged into the applied list alongside HTTP purchases',
+  );
   assert.equal(capturedBrowserPayload.skipAdminLogin, true);
   assert.equal(capturedBrowserPayload.skipDirectStripe, true);
   assert.equal(capturedBrowserPayload.headed, true);

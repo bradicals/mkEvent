@@ -530,12 +530,14 @@ function extractActivityShape({ bids = [], checkouts = [], donations = [], regis
 
   let silentBidCount = 0;
   let liveBidCount = 0;
+  let donationBidCount = 0;
   let maxBidCount = 0;
   let buyNowCount = 0;
   for (const bid of Array.isArray(bids) ? bids : []) {
     const itemTypeId = Number(bid?.item?.item_type_id ?? bid?.item_type_id ?? 10);
     if (itemTypeId === 20) liveBidCount += 1;
     else if (itemTypeId === 10) silentBidCount += 1;
+    else if (itemTypeId === 30) donationBidCount += 1;
     const bidType = Number(bid?.bid_type);
     if (bidType === 2) maxBidCount += 1;
     if (bidType === 3) buyNowCount += 1;
@@ -555,6 +557,7 @@ function extractActivityShape({ bids = [], checkouts = [], donations = [], regis
     if (toBoolFlag(d?.is_anonymous)) anonymousCount += 1;
     if (toFiniteNumber(d?.recurring_amount, 0) > 0 || d?.recurring_donation_id) recurringCount += 1;
   }
+  const totalDonations = Math.max(donationList.length, donationBidCount);
 
   const checkoutPayTypes = {};
   let customCheckoutCount = 0;
@@ -574,14 +577,16 @@ function extractActivityShape({ bids = [], checkouts = [], donations = [], regis
       withDonationCount,
     },
     auctionActivity: {
-      totalBids: Array.isArray(bids) ? bids.length : 0,
+      // Exclude item_type_id=30 donation rows already counted in donationActivity
+      // so donations are never double-counted as both bids and donations.
+      totalBids: Math.max(0, (Array.isArray(bids) ? bids.length : 0) - donationBidCount),
       silentBidCount,
       liveBidCount,
       maxBidCount,
       buyNowCount,
     },
     donationActivity: {
-      totalDonations: donationList.length,
+      totalDonations,
       anonymousCount,
       recurringCount,
       amountMin: Number.isFinite(donationMin) ? donationMin : 0,
@@ -744,10 +749,11 @@ async function snapshotEvent(payload, { fetchImpl = fetch, allowlist, sessionPoo
   const apiBaseUrl = String(payload?.apiBaseUrl || `${base}/api/v4`).replace(/\/$/, '');
   const eventId = String(payload?.eventId || '').trim();
   const orgToken = String(payload?.orgToken || '').trim();
+  const hasAdminCreds = Boolean(payload?.adminEmail && payload?.adminPassword);
   const envId = String(payload?.env || 'stage').trim();
 
-  if (!base || !eventId || !orgToken) {
-    throw new Error('baseUrl, eventId, and orgToken are required to snapshot an event.');
+  if (!base || !eventId || (!orgToken && !hasAdminCreds)) {
+    throw new Error('baseUrl, eventId, and either orgToken or admin credentials are required to snapshot an event.');
   }
   adminHttp.assertAllowed(base, allowlist);
 
@@ -761,13 +767,73 @@ async function snapshotEvent(payload, { fetchImpl = fetch, allowlist, sessionPoo
     'itemPackages',
   ];
 
-  const eventResp = await fetchApiV4Get({
-    fetchImpl,
-    apiBaseUrl,
-    path: `/events/${encodeURIComponent(eventId)}`,
-    orgToken,
-    allowlist,
-  });
+  let activeApiToken = orgToken;
+  let adminSession = null;
+
+  const ensureAdminSession = async () => {
+    if (adminSession) return adminSession;
+    if (!hasAdminCreds) return null;
+    adminSession = await adminHttp.adminLogin({
+      fetchImpl,
+      baseUrl: base,
+      organizationId: payload.organizationId || '',
+      adminEmail: payload.adminEmail,
+      adminPassword: payload.adminPassword,
+      allowlist,
+      sessionDir,
+    });
+    return adminSession;
+  };
+
+  let eventResp;
+  if (activeApiToken) {
+    try {
+      eventResp = await fetchApiV4Get({
+        fetchImpl,
+        apiBaseUrl,
+        path: `/events/${encodeURIComponent(eventId)}`,
+        orgToken: activeApiToken,
+        allowlist,
+      });
+    } catch (err) {
+      // Cross-org event: orgToken is scoped to a single org (returns 401/403/404).
+      // Fall back to the logged-in super-admin's read-only `api_ua` token so QA
+      // can snapshot & Zero-PII clone an event from ANY non-prod organization!
+      if (![401, 403, 404].includes(Number(err?.status)) || !hasAdminCreds) {
+        throw err;
+      }
+      eventResp = null;
+    }
+  }
+
+  if (!eventResp) {
+    const sess = await ensureAdminSession();
+    let adminToken = sess?.adminApiToken || '';
+    if (!adminToken && sess) {
+      const selUrl = `${base}/admin/select-organization.php`;
+      assertReadOnlyGet(selUrl, 'GET');
+      const selResp = await sess.request('GET', selUrl);
+      adminToken = adminHttp.scrapeHiddenToken(selResp.body);
+    }
+    if (!adminToken && sess) {
+      const itemsUrl = `${base}/admin/manage_items.php?event_id=${encodeURIComponent(eventId)}`;
+      assertReadOnlyGet(itemsUrl, 'GET');
+      const itemsResp = await sess.request('GET', itemsUrl);
+      adminToken = adminHttp.scrapeHiddenToken(itemsResp.body);
+    }
+    if (!adminToken) {
+      throw new Error(`Event #${eventId} is not accessible with the configured org token, and no super-admin API token could be retrieved from the admin session.`);
+    }
+    activeApiToken = adminToken;
+    eventResp = await fetchApiV4Get({
+      fetchImpl,
+      apiBaseUrl,
+      path: `/events/${encodeURIComponent(eventId)}`,
+      orgToken: activeApiToken,
+      allowlist,
+    });
+  }
+
   const rawEvent = eventResp?.data && !Array.isArray(eventResp.data) ? eventResp.data : eventResp;
   const eventSlug = String(payload?.eventSlug || rawEvent?.slug || '').trim();
   const eventShape = extractEventShape(rawEvent);
@@ -778,16 +844,45 @@ async function snapshotEvent(payload, { fetchImpl = fetch, allowlist, sessionPoo
     catch (_) { return { ok: false, data: fallback }; }
   };
 
-  const [biddersRes, itemsRes, landingRes, ticketFormsRes, bidsRes, checkoutsRes, donationsRes, regsRes] = await Promise.all([
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/bidders?with=phones,emails,tags`, orgToken, allowlist }), []),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/items?with=itemQuantities,category,tags,images,donors`, orgToken, allowlist }), []),
-    safeFetch(() => fetchApiV4Get({ fetchImpl, apiBaseUrl, path: `/events/${encodeURIComponent(eventId)}/bidapp-settings?with=ticketForms,images`, orgToken, allowlist }), null),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/ticket-forms?with=meal_choices`, orgToken, allowlist }), []),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/bids?with=item`, orgToken, allowlist, maxPages: 4 }), []),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/checkouts`, orgToken, allowlist, maxPages: 4 }), []),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/donations`, orgToken, allowlist, maxPages: 4 }), []),
-    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/registrations`, orgToken, allowlist, maxPages: 4 }), []),
+  const [biddersRes, itemsRes, landingRes, ticketFormsRes, bidsRes, checkoutsRes, donationsRes] = await Promise.all([
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/bidders?with=phones,emails,tags`, orgToken: activeApiToken, allowlist }), []),
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/items?with=itemQuantities,category,tags,images,donors`, orgToken: activeApiToken, allowlist }), []),
+    safeFetch(() => fetchApiV4Get({ fetchImpl, apiBaseUrl, path: `/events/${encodeURIComponent(eventId)}/bidapp-settings?with=ticketForms,images`, orgToken: activeApiToken, allowlist }), null),
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/ticket-forms?with=meal_choices`, orgToken: activeApiToken, allowlist }), []),
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/bids?with=item`, orgToken: activeApiToken, allowlist, maxPages: 4 }), []),
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/checkouts`, orgToken: activeApiToken, allowlist, maxPages: 4 }), []),
+    safeFetch(() => fetchPaginatedApiV4({ fetchImpl, apiBaseUrl, basePath: `/events/${encodeURIComponent(eventId)}/donations`, orgToken: activeApiToken, allowlist, maxPages: 4 }), []),
   ]);
+
+  // ClickBid API v4 scopes ticket registrations under each ticket form:
+  // GET /api/v4/events/{event}/ticket-forms/{ticketForm}/registrations
+  let regsOk = false;
+  const allRegistrations = [];
+  if (ticketFormsRes.ok && ticketFormsRes.data.length > 0) {
+    const regBatches = await Promise.all(
+      ticketFormsRes.data
+        .filter((tf) => tf?.id)
+        .slice(0, 10)
+        .map((tf) => safeFetch(
+          () => fetchPaginatedApiV4({
+            fetchImpl,
+            apiBaseUrl,
+            basePath: `/events/${encodeURIComponent(eventId)}/ticket-forms/${encodeURIComponent(tf.id)}/registrations`,
+            orgToken: activeApiToken,
+            allowlist,
+            maxPages: 2,
+          }),
+          [],
+        )),
+    );
+    for (const batch of regBatches) {
+      if (batch.ok) {
+        regsOk = true;
+        allRegistrations.push(...batch.data);
+      }
+    }
+  }
+  const regsRes = { ok: regsOk, data: allRegistrations };
 
   const bidders = extractBidderCohorts(biddersRes.data);
   if (biddersRes.ok) captured.push('bidders');
@@ -838,21 +933,18 @@ async function snapshotEvent(payload, { fetchImpl = fetch, allowlist, sessionPoo
   else notCaptured.push('ticketPages');
 
   // Optional GET-only Admin scrapes (auction_settings.php + table-seating) when admin creds exist
+  // and includeAdminSettings is not explicitly disabled.
   let auctionSettings = null;
   let tableSeating = null;
-  if (payload?.adminEmail && payload?.adminPassword && payload?.organizationId) {
+  if (hasAdminCreds && payload?.includeAdminSettings !== false) {
     try {
-      const session = await adminHttp.adminLogin({
-        fetchImpl,
-        baseUrl: base,
-        organizationId: payload.organizationId,
-        adminEmail: payload.adminEmail,
-        adminPassword: payload.adminPassword,
-        allowlist,
-        sessionDir,
-      });
-      // Switch active event (session navigation) then strictly GET read-only pages.
-      await session.request('GET', `${base}/admin/welcome.php?event_id=${encodeURIComponent(eventId)}`);
+      const session = await ensureAdminSession();
+      // Switch legacy PHP admin session cleanly using ?slug=<slug>&destroy=1
+      // (config/admin_setup_read.php resets $_SESSION['admin']['slug'] only on destroy).
+      const switchUrl = eventSlug
+        ? `${base}/admin/welcome.php?slug=${encodeURIComponent(eventSlug)}&destroy=1`
+        : `${base}/admin/welcome.php?event_id=${encodeURIComponent(eventId)}`;
+      await session.request('GET', switchUrl);
       const auctionUrl = `${base}/admin/auction_settings.php?expand=payments`;
       assertReadOnlyGet(auctionUrl, 'GET');
       const auctionResp = await session.request('GET', auctionUrl);

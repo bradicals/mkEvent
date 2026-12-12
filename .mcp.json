@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "mkevent": {
+      "command": "node",
+      "args": [
+        "./src/mcp/mkevent-mcp.cjs"
+      ]
+    }
+  }
+}

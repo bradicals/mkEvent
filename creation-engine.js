@@ -1077,6 +1077,7 @@
     }
     tracker.done('verify');
 
+    let postCreateResult = null;
     if (recipe.postCreateActivity?.enabled) {
       throwIfCancelled(signal);
       if (!config.api.adminEmail || !config.api.adminPassword) {
@@ -1101,6 +1102,12 @@
         }, signal ? { signal } : undefined);
         throwIfCancelled(signal);
         const httpPca = httpResult?.postCreateActivity || {};
+        postCreateResult = {
+          applied: Array.isArray(httpPca.applied) ? [...httpPca.applied] : [],
+          skipped: Array.isArray(httpPca.skipped) ? [...httpPca.skipped] : [],
+          warnings: Array.isArray(httpPca.warnings) ? [...httpPca.warnings] : [],
+          ...(httpPca.timings ? { timings: httpPca.timings } : {}),
+        };
         logSectionResult(progress, 'post-create', 'HTTP post-create activity', httpPca, { logSkipped: true });
         if (httpPca?.timings) {
           const t = httpPca.timings;
@@ -1151,7 +1158,7 @@
               butlerCheckouts: { enabled: false },
             },
           };
-          await new BrowserPostCreateActivityAdapter(progress).apply(
+          const browserPcaRes = await new BrowserPostCreateActivityAdapter(progress).apply(
             config,
             scopedRecipe,
             eventId,
@@ -1169,6 +1176,15 @@
             },
             { signal },
           );
+          const bpca = browserPcaRes; // adapter already unwraps .postCreateActivity
+          if (bpca && postCreateResult) {
+            postCreateResult = {
+              ...postCreateResult,
+              applied: [...(postCreateResult.applied || []), ...(Array.isArray(bpca.applied) ? bpca.applied : [])],
+              skipped: [...(postCreateResult.skipped || []), ...(Array.isArray(bpca.skipped) ? bpca.skipped : [])],
+              warnings: [...(postCreateResult.warnings || []), ...(Array.isArray(bpca.warnings) ? bpca.warnings : [])],
+            };
+          }
         }
         tracker.done('activityBrowser');
       }
@@ -1183,6 +1199,7 @@
       eventId,
       event: eventResponse,
       verification,
+      ...(postCreateResult ? { postCreateActivity: postCreateResult } : {}),
       adminUrl: eventCreation.adminUrl || MODEL.buildAdminEventUrl(recipe.environment.baseUrl, recipe.event.slug),
       publicUrl: eventCreation.publicUrl || MODEL.buildPublicEventUrl(recipe.environment.baseUrl, recipe.event.slug),
     };
@@ -1630,7 +1647,7 @@
               butlerCheckouts: { enabled: false },
             },
           };
-          await new BrowserPostCreateActivityAdapter(progress).apply(
+          const browserPcaRes = await new BrowserPostCreateActivityAdapter(progress).apply(
             config,
             scopedRecipe,
             eventId,
@@ -1648,6 +1665,15 @@
             },
             { signal },
           );
+          const bpca = browserPcaRes; // adapter already unwraps .postCreateActivity
+          if (bpca && postCreateResult) {
+            postCreateResult = {
+              ...postCreateResult,
+              applied: [...(postCreateResult.applied || []), ...(Array.isArray(bpca.applied) ? bpca.applied : [])],
+              skipped: [...(postCreateResult.skipped || []), ...(Array.isArray(bpca.skipped) ? bpca.skipped : [])],
+              warnings: [...(postCreateResult.warnings || []), ...(Array.isArray(bpca.warnings) ? bpca.warnings : [])],
+            };
+          }
         }
         tracker.done('activityBrowser');
       }

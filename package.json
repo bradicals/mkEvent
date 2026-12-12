@@ -10,6 +10,8 @@
     "test": "node --test",
     "mcp": "node src/mcp/mkevent-mcp.cjs",
     "mcp:sync": "electron . --export-mcp-profiles",
+    "plugin:zip": "node scripts/build-plugin-zip.mjs",
+    "plugin:sync-local": "node scripts/build-plugin-zip.mjs --sync-local",
     "electron:dev": "node scripts/electron-dev.mjs",
     "electron:start": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win",

@@ -235,6 +235,9 @@ test('snapshotEvent projects full event into Zero-PII EventBlueprint and strips 
         }),
       });
     }
+    if (url.includes('/api/v4/events/501/ticket-forms/1/registrations')) {
+      return res({ status: 200, body: JSON.stringify({ data: [{ id: 1, pay_type_id: 1, donation_amount: 50, rsvp: 0, refunded: 0 }], meta: { last_page: 1 } }) });
+    }
     if (url.includes('/api/v4/events/501/ticket-forms')) {
       return res({
         status: 200,
@@ -358,4 +361,69 @@ test('snapshotEvent follows HTTP 308 redirects on allowlisted hosts and blocks r
     }, { fetchImpl: evilFetch, allowlist: new Set(['cbodev2.com']) }),
     /not an allowed/i,
   );
+});
+
+test('snapshotEvent falls back to super-admin api_ua token when event belongs to a different organization', async () => {
+  const seenAuth = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    const auth = opts.headers?.Authorization || '';
+    if (auth) seenAuth.push({ url, auth });
+
+    if (url.endsWith('/admin/login.php') || url.endsWith('/admin/index.php')) {
+      if (method === 'GET') {
+        return res({ status: 200, body: '<form action="/admin/index.php"><input name="username"><input type="password" name="password"></form>' });
+      }
+      return res({ status: 302, location: '/admin/select-organization.php', cookies: ['PHPSESSID=cross-org-sid; path=/'] });
+    }
+    if (url.endsWith('/admin/select-organization.php')) {
+      return res({
+        status: 200,
+        body: '<input type="hidden" id="token" value="super-admin-ua-token-999"><form action="/admin/organization.php" method="post"><input name="organization-id"></form>',
+      });
+    }
+    if (url.endsWith('/admin/organization.php')) {
+      return res({ status: 200, body: '<html>org selected</html>' });
+    }
+    if (url.includes('/admin/welcome.php')) {
+      return res({ status: 200, body: '<html>welcome</html>' });
+    }
+    if (url.includes('/admin/auction_settings.php')) {
+      return res({ status: 200, body: '<form id="auction-settings-form"><select name="max_bidding"><option value="1" selected>Yes</option></select></form>' });
+    }
+    if (url.includes('/api/v4/events/4970')) {
+      // Org token for 2716 gets 401 on event 4970 (belongs to another org)
+      if (auth === 'Bearer org-2716-tok') {
+        return res({ status: 401, body: JSON.stringify({ message: 'Insufficient access' }) });
+      }
+      if (auth === 'Bearer super-admin-ua-token-999') {
+        if (url.endsWith('/api/v4/events/4970')) {
+          return res({ status: 200, body: JSON.stringify({ data: { id: 4970, slug: 'otherorgevent', event_config: { timezone: 'America/New_York' } } }) });
+        }
+        if (url.includes('/bidders')) {
+          return res({ status: 200, body: JSON.stringify({ data: [{ id: 1, bidder_number: 100, emails: [{ email: 'real@otherorg.org' }], phones: [{ phone: '5551234567' }] }], meta: { last_page: 1 } }) });
+        }
+        return res({ status: 200, body: JSON.stringify({ data: [], meta: { last_page: 1 } }) });
+      }
+    }
+    return res({ status: 404 });
+  };
+
+  const out = await snapshotEvent({
+    env: 'dev2',
+    baseUrl: 'https://cbodev2.com',
+    organizationId: '2716',
+    orgToken: 'org-2716-tok',
+    adminEmail: 'bradley',
+    adminPassword: 'pw',
+    eventId: '4970',
+  }, { fetchImpl, allowlist: new Set(['cbodev2.com']) });
+
+  assert.equal(out.ok, true);
+  assert.equal(out.blueprint.bidders.summary.totalCount, 1);
+  assert.equal(out.blueprint.bidders.cohorts[0].hasEmail, true);
+  assert.equal(out.blueprint.auctionSettings.maxBidding, true);
+  assert.equal(JSON.stringify(out.blueprint).includes('super-admin-ua-token-999'), false, 'admin token must never leak into blueprint');
+  assert.equal(JSON.stringify(out.blueprint).includes('real@otherorg.org'), false, 'other-org PII must still be stripped');
+  assert.ok(seenAuth.some((x) => x.auth === 'Bearer super-admin-ua-token-999' && x.url.includes('/bidders')));
 });

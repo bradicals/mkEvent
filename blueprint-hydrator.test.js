@@ -147,6 +147,39 @@ test('hydrateBlueprintToConfig produces a valid, synthetic mkEvent config and bu
   assert.equal(recipe.postCreateActivity.ticketPurchases.paymentMix.credit_card, 2);
 });
 
+test('hydrateBlueprintToConfig attaches the cloned donation item to ticket pages that had a donation section', () => {
+  const blueprint = {
+    blueprintType: 'mkEvent.EventBlueprint',
+    schemaVersion: 1,
+    eventShape: { timezone: 'America/Chicago', startOffsetDays: 0, durationDays: 1 },
+    bidders: { summary: { totalCount: 1 }, cohorts: [{ count: 1, hasEmail: true, hasPhone: true, phoneRegion: 'US' }] },
+    items: {
+      summary: { totalCount: 3, startNumber: 1 },
+      shapes: [
+        { type: 'silent', statusId: 1, count: 2, startingBidMin: 10, startingBidMax: 10, bidIncrementMin: 5, fmvMin: 0, fmvMax: 0 },
+        { type: 'donation', statusId: 1, count: 1, startingBidMin: 0, startingBidMax: 0, bidIncrementMin: 0, fmvMin: 0, fmvMax: 0 },
+      ],
+    },
+    ticketPages: [
+      { index: 0, settings: { creditCard: true }, individualTickets: [{ price: 50 }], hasDonationSection: true },
+      { index: 1, settings: { creditCard: true }, individualTickets: [{ price: 50 }], hasDonationSection: false },
+    ],
+  };
+
+  const { config } = hydrator.hydrateBlueprintToConfig(model.DEFAULT_CONFIG, blueprint, { seed: 1, todayDateOnly: '2026-12-10', model });
+  const donationIndex = config.items.activeTab === 'exact'
+    ? config.items.exact.records.findIndex((r) => r.type === 'donation')
+    : config.items.bulk.silentCount + config.items.bulk.liveCount;
+  const field = config.items.activeTab === 'exact' ? 'donationItemExactIndexes' : 'donationItemBulkIndexes';
+  assert.deepEqual(config.ticketPages.pages[0][field], [donationIndex]);
+  assert.deepEqual(config.ticketPages.pages[1][field], []);
+
+  // Survives event-model's type-based pruning
+  const pruned = model.pruneTicketPagesForItems(config.ticketPages, config.items);
+  assert.deepEqual(pruned.ticketPages.pages[0][field], [donationIndex]);
+  assert.equal(pruned.drops.length, 0);
+});
+
 test('hydrateBlueprintToConfig synthesizes unique phones and emails across large heterogeneous cohorts', () => {
   const blueprint = {
     blueprintType: 'mkEvent.EventBlueprint',
@@ -182,4 +215,47 @@ test('hydrateBlueprintToConfig synthesizes unique phones and emails across large
   assert.equal(new Set(emails).size, 120, 'all synthetic emails must be unique');
   assert.equal(phones.length, 100, 'only cohorts with hasPhone=true get phones');
   assert.equal(new Set(phones).size, 100, 'all synthetic phones must be unique (ClickBid enforces distinct)');
+});
+
+test('hydrateBlueprintToConfig promotes invisible/closed items to Active when seeding activity', () => {
+  const blueprint = {
+    blueprintType: 'mkEvent.EventBlueprint',
+    schemaVersion: 1,
+    capturedAt: '2026-12-10T20:00:00Z',
+    source: { environment: 'dev2', readOnly: true },
+    coverage: { captured: ['eventShape', 'items', 'auctionSettings', 'activityShape'], notCaptured: [] },
+    eventShape: { timezone: 'America/Detroit', startOffsetDays: -30, durationDays: 0, onCallOffsetDays: 0 },
+    auctionSettings: { customPaymentTypes: ['FUNNY MONEY'] },
+    bidders: { summary: { totalCount: 5, numberedCount: 5, startNumber: 100 }, cohorts: [{ count: 5, hasEmail: true, hasPhone: true, phoneRegion: 'US', acceptTexts: true }] },
+    items: {
+      summary: { totalCount: 3, startNumber: 100, categoryCount: 2 },
+      shapes: [
+        { type: 'silent', statusId: 6, count: 1, startingBidMin: 100, startingBidMax: 100, bidIncrementMin: 20, bidIncrementMax: 20, fmvMin: 300, fmvMax: 300 },
+        { type: 'quantity', statusId: 6, count: 1, startingBidMin: 25, startingBidMax: 25, bidIncrementMin: 1, bidIncrementMax: 1, fmvMin: 25, fmvMax: 25, qtyMax: 10 },
+        { type: 'donation', statusId: 6, count: 1, startingBidMin: 1, startingBidMax: 1, bidIncrementMin: 1, bidIncrementMax: 1, fmvMin: 0, fmvMax: 0 },
+      ],
+    },
+    ticketPages: [],
+    activityShape: {
+      ticketPurchases: { total: 0, paymentMix: { credit_card: 0, check: 0, cash: 0, invoice: 0, other: 0 }, withDonationCount: 0 },
+      auctionActivity: { totalBids: 4, silentBidCount: 0, liveBidCount: 0, maxBidCount: 0 },
+      donationActivity: { totalDonations: 2, anonymousCount: 0, amountMin: 25, amountMax: 100 },
+      butlerCheckouts: { totalCheckouts: 2, customCheckoutCount: 1, byPayTypeId: { '99': 1 } },
+    },
+  };
+
+  const hydrated = hydrator.hydrateBlueprintToConfig(model.DEFAULT_CONFIG, blueprint, {
+    seed: 99,
+    name: 'Closed Clone Test',
+    slug: 'closedclonetest',
+    model,
+  });
+
+  const silent = hydrated.config.items.exact.records.find((r) => r.type === 'silent');
+  const donation = hydrated.config.items.exact.records.find((r) => r.type === 'donation');
+  const qty = hydrated.config.items.exact.records.find((r) => r.type === 'quantity');
+  assert.equal(silent.status_id, 1, 'silent item promoted to Active so post-create bids succeed');
+  assert.equal(donation.status_id, 1, 'donation item promoted to Active so post-create donations succeed');
+  assert.equal(qty.status_id, 6, 'non-targeted quantity item preserves its original status');
+  assert.equal(hydrated.config.postCreateActivity.butlerCheckouts.enabled, false);
 });

@@ -89,6 +89,7 @@ function requirePlaywright() {
   const candidates = [
     explicit,
     'playwright',
+    'playwright-core',
     '@playwright/test',
   ].filter(Boolean);
 
@@ -1433,7 +1434,9 @@ async function applyPostCreateActivity(page, baseUrl, eventSlug, postCreateActiv
         purchaseResults = await mapWithConcurrency(supportedExecutionPlan, concurrency, async (paymentMethod, idx) => {
           const itemStartedAt = Date.now();
           const purchaseOrdinal = customOrdinals ? Number(customOrdinals[idx].purchaseIndex) : idx;
-          const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal);
+          const purchaseTarget = resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal, {
+            requirePaid: paymentMethod === 'credit_card',
+          });
           const addDonation = donationFlags[idx] === true;
           try {
             const result = await withRetry(
@@ -1524,7 +1527,7 @@ async function createEventViaAdmin(payload) {
   }
 
   const headed = payload.headed === true || (payload.headed !== false && HEADED);
-  const browser = await browserType.launch({
+  const browser = await launchChromiumWithFallback(browserType, {
     headless: !headed,
     args: ['--ignore-certificate-errors'],
   });
@@ -1653,31 +1656,58 @@ async function createEventViaAdmin(payload) {
   }
 }
 
+// Launch bundled Playwright browser when installed; if running from playwright-core
+// without a downloaded Chromium binary, fall back to system Chrome then Edge.
+async function launchChromiumWithFallback(browserType, options) {
+  try {
+    return await browserType.launch(options);
+  } catch (bundledErr) {
+    if (browserType.name() !== 'chromium') throw bundledErr;
+    for (const channel of ['chrome', 'msedge']) {
+      try {
+        return await browserType.launch({ ...options, channel });
+      } catch (_) {
+        // try next installed browser channel
+      }
+    }
+    throw bundledErr;
+  }
+}
+
 // The test environments' create-payment guard shows a reCAPTCHA to Playwright's bundled
 // Chromium, which tells the page it is automated. Installed Chrome with that flag off was
 // not challenged (cbodev2, 2026-12-05), so captcha runs use it when it will start.
 async function launchCheckoutBrowser(browserType, { headed = false, captchaRun = false, hideUntilCaptcha = false } = {}) {
   const bundled = { headless: !headed, args: ['--ignore-certificate-errors'] };
+  const stealthOpts = {
+    ...bundled,
+    args: [
+      ...bundled.args,
+      '--disable-blink-features=AutomationControlled',
+      // Keep off-screen checkout windows rendering at full speed without throttling.
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      ...(hideUntilCaptcha ? ['--window-position=-32000,-32000'] : []),
+    ],
+    ignoreDefaultArgs: ['--enable-automation'],
+  };
   if (captchaRun && browserType.name() === 'chromium') {
     try {
-      return await browserType.launch({
-        ...bundled,
-        channel: 'chrome',
-        args: [
-          ...bundled.args,
-          '--disable-blink-features=AutomationControlled',
-          // Keep off-screen checkout windows rendering at full speed without throttling.
-          '--disable-backgrounding-occluded-windows',
-          '--disable-renderer-backgrounding',
-          ...(hideUntilCaptcha ? ['--window-position=-32000,-32000'] : []),
-        ],
-        ignoreDefaultArgs: ['--enable-automation'],
-      });
+      return await browserType.launch({ ...stealthOpts, channel: 'chrome' });
     } catch (err) {
       process.stderr.write(`[fallback] Could not start installed Chrome (${String(err.message).split('\n')[0]}); using bundled Chromium, so a reCAPTCHA is likely.\n`);
+      try {
+        return await browserType.launch(bundled);
+      } catch (bundledErr) {
+        try {
+          return await browserType.launch({ ...stealthOpts, channel: 'msedge' });
+        } catch (_) {
+          throw bundledErr;
+        }
+      }
     }
   }
-  return browserType.launch(bundled);
+  return launchChromiumWithFallback(browserType, bundled);
 }
 
 async function applyStandalonePostCreateActivity(payload) {
@@ -1736,7 +1766,7 @@ async function captureAdminSession(payload) {
     throw new Error(`Unsupported Playwright browser: ${payload.browser}`);
   }
 
-  const browser = await browserType.launch({
+  const browser = await launchChromiumWithFallback(browserType, {
     headless: false,
     args: ['--ignore-certificate-errors'],
   });

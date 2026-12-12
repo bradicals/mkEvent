@@ -7,8 +7,12 @@ sandbox/results/
 # Hermes planning workspace (local working docs, not part of the app)
 .hermes/
 
-# Claude Code local tooling (dev-server preview config, etc.)
-.claude/
+# Claude Code local tooling (keep tracked plugin skills, ignore local settings)
+.claude/*
+!.claude/skills/
+.claude/skills/**/*.local
+.claude/skills/**/*.local.md
+mkevent-plugin.zip
 
 # Windows "Zone.Identifier" files (NTFS alternate data streams from Internet
 # downloads). Pattern has no colon so it also catches the U+F03A look-alike

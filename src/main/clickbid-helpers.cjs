@@ -112,7 +112,7 @@ function adminEventUrl(baseUrl, eventSlug) {
   const slug = String(eventSlug || '').trim();
   const cleanBase = String(baseUrl || '').replace(/\/$/, '');
   if (!slug || !cleanBase) return '';
-  return `${cleanBase}/app/public/admin/${encodeURIComponent(slug)}/manage-bidders`;
+  return `${cleanBase}/admin/welcome.php?slug=${encodeURIComponent(slug)}&destroy=1`;
 }
 
 function ticketPagePublicUrl(baseUrl, eventSlug, formName) {
@@ -412,12 +412,16 @@ function resolvePostCreatePurchaseTarget(postCreateActivity, ticketPages) {
   };
 }
 
-function resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal = 0) {
+function resolvePostCreatePurchaseTargetForOrdinal(resolvedTarget, purchaseOrdinal = 0, { requirePaid = false } = {}) {
   const candidates = Array.isArray(resolvedTarget?.candidates) ? resolvedTarget.candidates : [];
   if (resolvedTarget?.targetMode !== 'mixed' || candidates.length === 0) {
     return resolvedTarget;
   }
-  const candidate = candidates[purchaseOrdinal % candidates.length] || candidates[0];
+  const paidCandidates = requirePaid
+    ? candidates.filter((c) => Number(c?.targetConfig?.price) > 0)
+    : candidates;
+  const pool = paidCandidates.length > 0 ? paidCandidates : candidates;
+  const candidate = pool[purchaseOrdinal % pool.length] || pool[0];
   return {
     ...resolvedTarget,
     targetType: candidate.targetType,
@@ -533,15 +537,19 @@ function buildBidderDisplayName(bidder) {
 
 function filterPostCreateAuctionItems(items, activity) {
   const source = Array.isArray(items) ? items : [];
-  return source.filter((item) => (
+  const typeMatched = source.filter((item) => (
     (activity?.includeSilent !== false && Number(item?.item_type_id) === ITEM_TYPE_IDS.silent)
     || (activity?.includeLive !== false && Number(item?.item_type_id) === ITEM_TYPE_IDS.live)
   ));
+  const activeOnly = typeMatched.filter((item) => item?.status_id == null || Number(item.status_id) === 1);
+  return activeOnly.length > 0 ? activeOnly : typeMatched;
 }
 
 function filterPostCreateDonationItems(items) {
-  return (Array.isArray(items) ? items : [])
+  const typeMatched = (Array.isArray(items) ? items : [])
     .filter((item) => Number(item?.item_type_id) === ITEM_TYPE_IDS.donation);
+  const activeOnly = typeMatched.filter((item) => item?.status_id == null || Number(item.status_id) === 1);
+  return activeOnly.length > 0 ? activeOnly : typeMatched;
 }
 
 function pickRandom(list) {
